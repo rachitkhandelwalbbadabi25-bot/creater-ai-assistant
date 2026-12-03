@@ -5,6 +5,7 @@ import { emotionAgentNode } from "./emotionAgent.js";
 import { laptopAgentNode } from "./laptopAgent.js";
 import { projectAgentNode } from "./projectAgent.js";
 import { skillAgentNode } from "./skillAgent.js";
+import { findMatchingSkill } from "@skills/manager.js";
 import { createLogger } from "@utils/logger.js";
 import plannerAgentNode from "../agents/plannerAgent.js";
 import { formatErrorForUser } from "@utils/errorHandler.js";
@@ -15,9 +16,12 @@ import { ExecutionModeEnum, IntentEnum } from "../runtime/semantic/semanticTypes
 import { normalizeIntent } from "../runtime/semantic/intentDetector.js";
 import { addMessage } from "@memory/shortTerm.js";
 import { detectComplexity } from "../orchestration/complexityDetector.js";
+import { routeFastCommand } from "./commandRouter.js";
 import executionAgentNode from "../agents/executionAgent.js";
 import { runAgentBus } from "../orchestration/agentBus.js";
 import { tracer } from "../monitoring/tracer.js";
+import { getDB, initDatabase } from "@memory/db.js";
+import { listLearnedLessons, getSkillPromotionCandidates } from "../intelligence/proceduralMemory.js";
 
 const log = createLogger("graph/supervisor");
 
@@ -94,8 +98,81 @@ const AGENTS: Record<string, AgentNode> = {
   skillAgent: skillAgentNode,
 };
 
+function buildLiveSelfEvolutionSummary(): string {
+  try {
+    initDatabase();
+    const lessons = listLearnedLessons(10);
+    const candidates = getSkillPromotionCandidates(5);
+    const db = getDB();
+    const totalRow = db.prepare("SELECT COUNT(*) as cnt FROM learned_lessons").get() as { cnt?: number } | undefined;
+    const totalLessons = totalRow?.cnt ?? lessons.length;
+
+    let savedSkills: Array<{ name: string; description?: string; usage_count?: number }> = [];
+    try {
+      savedSkills = db
+        .prepare("SELECT name, description, usage_count FROM skills ORDER BY usage_count DESC LIMIT 6")
+        .all() as Array<{ name: string; description?: string; usage_count?: number }>;
+    } catch {
+      savedSkills = [];
+    }
+
+    const lines: string[] = [
+      `🧠 **My Live Self-Evolution & Learned Skills**`,
+      `• **Learned Playbook Lessons (SQLite)**: ${totalLessons}`,
+      `• **Saved Reusable Skills**: ${savedSkills.length}`,
+      `• **Ready to Promote as Skill**: ${candidates.length}`,
+    ];
+
+    if (savedSkills.length > 0) {
+      lines.push(`\n**Saved Skills:**`);
+      for (const s of savedSkills) {
+        lines.push(`- **${s.name}** (${s.usage_count ?? 0} uses)${s.description ? ` — ${s.description.slice(0, 120)}` : ""}`);
+      }
+    }
+
+    if (lessons.length > 0) {
+      lines.push(`\n**Top Recent Learned Lessons:**`);
+      for (const l of lessons.slice(0, 5)) {
+        const status = `${l.successCount}✓/${l.failCount}✗${l.promotedSkill ? " • Promoted" : ""}`;
+        lines.push(`- **[${l.domain}]** (${status}): ${l.strategy.slice(0, 110)}`);
+      }
+    } else {
+      lines.push(`\nAbhi tak koi task lesson record nahi hua hai — jaise hi tum mujhe real tasks doge (files, browser, apps, system), main har working strategy aur galti SQLite me learn karke future runs me use karunga.`);
+    }
+
+    if (candidates.length > 0) {
+      lines.push(`\n💡 Tip: Chat ke upar **ProactiveBar** me **"Save as Skill"** click karke proven lessons ko permanent skills me promote kar sakte ho.`);
+    }
+
+    return lines.join("\n");
+  } catch {
+    return "Main apni Self-Evolution SQLite playbook se har task ki working strategy aur mistakes learn karta hoon, aur repeated successful workflows ko reusable skills me promote kar sakta hoon.";
+  }
+}
+
 function getDeterministicConversationReply(input: string): string | null {
-  const normalized = input.trim().toLowerCase().replace(/[!.?]+$/g, "");
+  const trimmed = input.trim();
+  if (/^[?!.,\s]+$/.test(trimmed)) {
+    return "Hey! Did you need help with something? Tell me what you'd like to do.";
+  }
+  const normalized = trimmed.toLowerCase().replace(/[!.?]+$/g, "").trim();
+  if (
+    /\b(?:self[\s-]?evolution|learned\s+(?:skills?|lessons?)|evolution\s+skills?|playbook)\b/i.test(normalized) &&
+    /\b(?:tell|show|list|what|bata|batao|dikha|dikhao|your|apne|apni|tumhare|tumhari|tere|teri|have\s+you\s+learned)\b/i.test(
+      normalized
+    ) &&
+    !/\b(?:search|google)\b/i.test(normalized)
+  ) {
+    return buildLiveSelfEvolutionSummary();
+  }
+  if (
+    /^(?:(?:bro|bhai|yaar|arre|are|hey|ok|okay)\s+)*(?:kuch\s+nahi|kuch\s+nhi|nothing(?:\s+much)?)(?:\s+(?:bas|just))?(?:\s+(?:test|testing)\s*(?:kar\s+raha\s+tha|kar\s+rha\s+tha)?)?$/i.test(
+      normalized
+    ) ||
+    /^(?:(?:bro|bhai|yaar|ok|okay)\s+)*(?:bas\s+test\s+kar\s+raha\s+tha|just\s+testing)$/i.test(normalized)
+  ) {
+    return "All good bro! Jab bhi koi kaam ya question ho, bas bol dena.";
+  }
   const replies: Record<string, string> = {
     hi: "Hi! How can I help?",
     hello: "Hello! How can I help?",
@@ -204,7 +281,8 @@ async function routeExecutionState(
 async function resolvePendingIntentIfPresent(
   input: string,
   channel: GraphState["channel"],
-  onToken?: (token: string) => void
+  onToken?: (token: string) => void,
+  sessionId?: string
 ): Promise<string | null> {
   const {
     getPendingIntent,
@@ -220,27 +298,34 @@ async function resolvePendingIntentIfPresent(
     cleanPendingReminderContent,
   } = await import("../conversation/pendingIntentStore.js");
 
-  const pendingApproval = getPendingActionApproval(channel);
+  const pendingApproval =
+    getPendingActionApproval(channel, sessionId) ??
+    (sessionId ? getPendingActionApproval(channel) : undefined);
   if (pendingApproval) {
     if (isExplicitCancellation(input) || isExplicitRejection(input)) {
-      clearPendingActionApproval(channel);
+      clearPendingActionApproval(channel, sessionId);
+      if (sessionId) clearPendingActionApproval(channel);
       const cancelMsg = `🛑 Cancelled pending ${pendingApproval.actionType} on "${pendingApproval.targetTitle || pendingApproval.target}".`;
-      persistDeterministicConversation(input, cancelMsg, channel);
+      persistDeterministicConversation(input, cancelMsg, channel, sessionId);
       onToken?.(cancelMsg);
       return cancelMsg;
     }
 
     const modifiedText = extractApprovalModification(input);
     if (modifiedText) {
-      setPendingActionApproval(channel, {
-        ...pendingApproval,
-        params: { ...pendingApproval.params, commentText: modifiedText },
-        approvalState: "modified",
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 5 * 60 * 1000,
-      });
+      setPendingActionApproval(
+        channel,
+        {
+          ...pendingApproval,
+          params: { ...pendingApproval.params, commentText: modifiedText },
+          approvalState: "modified",
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 5 * 60 * 1000,
+        },
+        sessionId
+      );
       const modMsg = `Updated text to "${modifiedText}". Reply "yes" or "approve" to publish on "${pendingApproval.targetTitle || pendingApproval.target}", or "cancel" to abort.`;
-      persistDeterministicConversation(input, modMsg, channel);
+      persistDeterministicConversation(input, modMsg, channel, sessionId);
       onToken?.(modMsg);
       return modMsg;
     }
@@ -248,14 +333,17 @@ async function resolvePendingIntentIfPresent(
     if (isExplicitApproval(input)) {
       if (pendingApproval.params.planId) {
         const { resumePausedPlan } = await import("../orchestration/universalExecutor.js");
-        const resumed = await resumePausedPlan(channel, "approved");
+        const resumed =
+          (await resumePausedPlan(channel, "approved", { sessionId })) ??
+          (sessionId ? await resumePausedPlan(channel, "approved") : null);
         if (resumed) {
-          persistDeterministicConversation(input, resumed.summary, channel);
+          persistDeterministicConversation(input, resumed.summary, channel, sessionId);
           onToken?.(resumed.summary);
           return resumed.summary;
         }
       }
-      clearPendingActionApproval(channel);
+      clearPendingActionApproval(channel, sessionId);
+      if (sessionId) clearPendingActionApproval(channel);
       if (pendingApproval.actionType === "youtube.comment") {
         const { dispatchTool } = await import("../tools/dispatcher.js");
         const commentText = String(pendingApproval.params.commentText || "");
@@ -267,26 +355,50 @@ async function resolvePendingIntentIfPresent(
           mediaSubtype: pendingApproval.params.mediaSubtype || "video",
         })) as string | { message?: string };
         const msg = typeof res === "string" ? res : res?.message || `Submitted comment "${commentText}".`;
-        persistDeterministicConversation(input, msg, channel);
+        persistDeterministicConversation(input, msg, channel, sessionId);
+        onToken?.(msg);
+        return msg;
+      }
+      if (pendingApproval.actionType === "browser.autonomous_act") {
+        const { dispatchTool } = await import("../tools/dispatcher.js");
+        const goal = String(pendingApproval.params.goal || pendingApproval.target || "");
+        const startUrl = typeof pendingApproval.params.startUrl === "string" ? pendingApproval.params.startUrl : undefined;
+        const formData =
+          pendingApproval.params.formData && typeof pendingApproval.params.formData === "object"
+            ? (pendingApproval.params.formData as Record<string, string>)
+            : undefined;
+        onToken?.(`✅ Approval received — submitting "${goal}"...\n`);
+        const res = (await dispatchTool("browser.autonomous_act", {
+          goal,
+          ...(startUrl ? { startUrl } : {}),
+          ...(formData ? { formData } : {}),
+          approved: true,
+          requireApprovalForSubmit: false,
+        })) as { success?: boolean; summary?: string; error?: string };
+        const msg =
+          res?.summary || (res?.success ? `Completed browser action: ${goal}` : `Failed: ${res?.error || "unknown error"}`);
+        persistDeterministicConversation(input, msg, channel, sessionId);
         onToken?.(msg);
         return msg;
       }
     }
   }
 
-  const pending = getPendingIntent(channel);
+  const pending = getPendingIntent(channel, sessionId) ?? (sessionId ? getPendingIntent(channel) : undefined);
   if (!pending) return null;
 
   if (isExplicitCancellation(input)) {
-    clearPendingIntent(channel);
+    clearPendingIntent(channel, sessionId);
+    if (sessionId) clearPendingIntent(channel);
     const cancelMsg = "👍 Cancelled the pending reminder.";
-    persistDeterministicConversation(input, cancelMsg, channel);
+    persistDeterministicConversation(input, cancelMsg, channel, sessionId);
     onToken?.(cancelMsg);
     return cancelMsg;
   }
 
   if (isExplicitCommandOverride(input)) {
-    clearPendingIntent(channel);
+    clearPendingIntent(channel, sessionId);
+    if (sessionId) clearPendingIntent(channel);
     return null; // Fall through to normal supervisor routing
   }
 
@@ -297,25 +409,27 @@ async function resolvePendingIntentIfPresent(
       const runAtMs = parseReminderTime(input);
       if (!runAtMs || isNaN(runAtMs) || runAtMs <= Date.now()) {
         const errorMsg = `Please provide a valid time (for example, "9:42 AM" or "in 30 minutes") to remind you to ${pending.collectedFields.title}.`;
-        persistDeterministicConversation(input, errorMsg, channel);
+        persistDeterministicConversation(input, errorMsg, channel, sessionId);
         onToken?.(errorMsg);
         return errorMsg;
       }
 
-      clearPendingIntent(channel);
+      clearPendingIntent(channel, sessionId);
+      if (sessionId) clearPendingIntent(channel);
       const res = await createReminder({
         title: pending.collectedFields.title as string,
         scheduledAt: runAtMs,
         channel,
       });
       const responseMsg = res.message || (res.success ? "Action completed." : `Failed: ${res.error}`);
-      persistDeterministicConversation(input, responseMsg, channel);
+      persistDeterministicConversation(input, responseMsg, channel, sessionId);
       onToken?.(responseMsg);
       return responseMsg;
     }
 
     // Default requiredField: CONTENT
-    clearPendingIntent(channel);
+    clearPendingIntent(channel, sessionId);
+    if (sessionId) clearPendingIntent(channel);
     const cleanedTitle = cleanPendingReminderContent(input);
     const res = await createReminder({
       title: cleanedTitle,
@@ -324,7 +438,7 @@ async function resolvePendingIntentIfPresent(
       channel,
     });
     const responseMsg = res.message || (res.success ? "Action completed." : `Failed: ${res.error}`);
-    persistDeterministicConversation(input, responseMsg, channel);
+    persistDeterministicConversation(input, responseMsg, channel, sessionId);
     onToken?.(responseMsg);
     return responseMsg;
   }
@@ -350,15 +464,25 @@ export async function processMessageStreaming(
     logMemorySnapshot(`Workflow ${workflowCount} start`);
   }
 
-  const pendingResolved = await resolvePendingIntentIfPresent(input, channel, onToken);
+  const pendingResolved = await resolvePendingIntentIfPresent(input, channel, onToken, sessionId);
   if (pendingResolved) {
     logPerf(log, "processMessageStreaming resolved via pending intent", startTime, { channel });
     return pendingResolved;
   }
 
   let state: GraphState = createInitialState(input, channel, sessionId);
+  let streamedChars = 0;
+  const wrappedOnToken = onToken
+    ? (token: string) => {
+        if (token) {
+          streamedChars += token.length;
+          onToken(token);
+        }
+      }
+    : undefined;
+
   try {
-    state.onToken = onToken;
+    state.onToken = wrappedOnToken;
     if (IS_RUNTIME_DEBUG) {
       log.info(`Processing (stream): "${input.slice(0, 80)}..." [${channel}]`);
     }
@@ -370,7 +494,7 @@ export async function processMessageStreaming(
       state.targetAgent = "deterministic";
       state.currentStep = "done";
       persistDeterministicConversation(input, deterministicReply, channel, sessionId);
-      onToken?.(deterministicReply);
+      wrappedOnToken?.(deterministicReply);
       logPerf(log, "processMessageStreaming completed", startTime, {
         agent: state.targetAgent,
         intent: state.intent,
@@ -380,22 +504,67 @@ export async function processMessageStreaming(
       return deterministicReply;
     }
 
+    const matchedSkill = findMatchingSkill(input);
+    if (matchedSkill) {
+      state = await tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(state));
+      state.intent = "skill_execution";
+      state.targetAgent = "skillAgent";
+      state.currentStep = "done";
+      persistDeterministicConversation(input, state.response, channel, sessionId);
+      wrappedOnToken?.(state.response);
+      logPerf(log, "processMessageStreaming completed", startTime, {
+        agent: "skillAgent",
+        intent: "skill_execution",
+        skill: matchedSkill.name,
+        responseLen: state.response.length,
+      });
+      return state.response;
+    }
+
+    const fastCmd = routeFastCommand(input);
     const compResult = detectComplexity(input);
-    if (compResult.mode === "multi-agent") {
-      const multiAgentResponse = await runAgentBus({ userGoal: input, requestId });
+    if (!fastCmd && compResult.mode === "multi-agent") {
+      const multiAgentResponse = await runAgentBus({
+        userGoal: input,
+        requestId,
+        channel,
+        sessionId,
+        onProgress: wrappedOnToken,
+      });
       state.response = multiAgentResponse;
-      onToken?.(multiAgentResponse);
+      addMessage("user", input, channel, { intent: "multi_agent", sessionId });
+      addMessage("assistant", multiAgentResponse, channel, { intent: "multi_agent", sessionId });
+      if (streamedChars === 0 && multiAgentResponse) {
+        wrappedOnToken?.(multiAgentResponse);
+      }
     } else {
       const routed = await routeExecutionState(state, input);
       state = routed.state;
 
       if (!routed.bypassedExecution) {
-        const agentName = state.targetAgent || "taskAgent";
-        const agentFn = AGENTS[agentName] ?? taskAgentNode;
-        if (state.targetAgent === "plannerAgent") {
-          log.info("[PLANNER_AGENT_DISPATCH]", { requestId, intent: state.intent, targetAgent: state.targetAgent });
+        let currentAgent = state.targetAgent || "taskAgent";
+        const maxRedispatch = 6;
+        let redispatchCount = 0;
+        while (redispatchCount <= maxRedispatch) {
+          const executedAgent = currentAgent;
+          const agentFn = AGENTS[executedAgent] ?? taskAgentNode;
+          if (executedAgent === "plannerAgent") {
+            log.info("[PLANNER_AGENT_DISPATCH]", { requestId, intent: state.intent, targetAgent: executedAgent });
+          }
+          state = await tracer.trace(`agent:${executedAgent}`, "agent", () => agentFn(state));
+          if (!state.targetAgent || state.targetAgent === executedAgent) {
+            break;
+          }
+          if (++redispatchCount > maxRedispatch) {
+            log.warn("[REDISPATCH_LIMIT]", { from: executedAgent, to: state.targetAgent });
+            break;
+          }
+          currentAgent = state.targetAgent;
         }
-        state = await tracer.trace(`agent:${agentName}`, "agent", () => agentFn(state));
+      }
+
+      if (streamedChars === 0 && state.response) {
+        wrappedOnToken?.(state.response);
       }
     }
 
@@ -445,7 +614,7 @@ export async function processMessage(
     logMemorySnapshot(`Workflow ${workflowCount} start`);
   }
 
-  const pendingResolved = await resolvePendingIntentIfPresent(input, channel);
+  const pendingResolved = await resolvePendingIntentIfPresent(input, channel, undefined, sessionId);
   if (pendingResolved) {
     logPerf(log, "processMessage resolved via pending intent", startTime, { channel });
     return pendingResolved;
@@ -479,9 +648,22 @@ export async function processMessage(
         return deterministicReply;
       }
 
+      const matchedSkill = findMatchingSkill(input);
+      if (matchedSkill) {
+        const currentState = state;
+        state = await tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(currentState));
+        state.intent = "skill_execution";
+        state.targetAgent = "skillAgent";
+        state.currentStep = "done";
+        persistDeterministicConversation(input, state.response, channel, sessionId);
+        tracer.endTrace(trace.id, "completed");
+        return state.response;
+      }
+
+      const fastCmd = routeFastCommand(input);
       const compResult = detectComplexity(input);
-      if (compResult.mode === "multi-agent") {
-        const multiAgentResponse = await runAgentBus({ userGoal: input, requestId });
+      if (!fastCmd && compResult.mode === "multi-agent") {
+        const multiAgentResponse = await runAgentBus({ userGoal: input, requestId, channel, sessionId });
         state.response = multiAgentResponse;
       } else {
         const routed = await routeExecutionState(state, input);

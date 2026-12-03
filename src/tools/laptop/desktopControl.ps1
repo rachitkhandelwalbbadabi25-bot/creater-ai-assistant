@@ -650,38 +650,85 @@ switch ($Action.ToLower()) {
         [DesktopNative]::mouse_event([DesktopNative]::MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
         Start-Sleep -Milliseconds 160
 
-        # Verify the click actually focused an editable input before sending Ctrl+A / Ctrl+V
+        # Verify the click actually focused an editable input (including Lexical/DraftJS/Slate contenteditable) before pasting
         $isEditable = $false
+        $isRichContentEditable = $false
         $focusedRole = ""
         try {
             $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
             if ($focused) {
-                $ct = $focused.Current.ControlType
-                $focusedRole = if ($ct) { $ct.ProgrammaticName } else { "" }
-                $vpObj = $null
-                $hasWritableValue = $false
-                $hasReadOnlyValue = $false
-                if ($focused.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
-                    if ($vpObj.Current.IsReadOnly) {
-                        $hasReadOnlyValue = $true
-                    } else {
-                        $hasWritableValue = $true
+                $checkNodes = @($focused)
+                try {
+                    $parentNode = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($focused)
+                    if ($null -ne $parentNode) { $checkNodes += $parentNode }
+                } catch {}
+
+                foreach ($node in $checkNodes) {
+                    $ct = $node.Current.ControlType
+                    if ([string]::IsNullOrEmpty($focusedRole) -and $ct) { $focusedRole = $ct.ProgrammaticName }
+                    $nodeName = try { $node.Current.Name } catch { "" }
+                    $locType = try { $node.Current.LocalizedControlType } catch { "" }
+                    $vpObj = $null
+                    $hasWritableValue = $false
+                    $hasReadOnlyValue = $false
+                    if ($node.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
+                        if ($vpObj.Current.IsReadOnly) {
+                            $hasReadOnlyValue = $true
+                        } else {
+                            $hasWritableValue = $true
+                        }
                     }
-                }
-                if ($hasWritableValue) {
-                    $isEditable = $true
-                } elseif (($ct -eq [System.Windows.Automation.ControlType]::Edit -or $ct -eq [System.Windows.Automation.ControlType]::ComboBox) -and -not $hasReadOnlyValue) {
-                    $isEditable = $true
-                } elseif ($ct -eq [System.Windows.Automation.ControlType]::Document) {
-                    $focusRect = $focused.Current.BoundingRectangle
-                    $tpObj = $null
-                    $hasTextPattern = $focused.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tpObj)
-                    $isCompactCompose = (-not [double]::IsInfinity($focusRect.Width) -and $focusRect.Width -gt 0 -and $focusRect.Width -le 1400 -and $focusRect.Height -gt 0 -and $focusRect.Height -le 480)
-                    if ($isCompactCompose -or $hasTextPattern) {
+                    if ($hasWritableValue) {
                         $isEditable = $true
+                        break
+                    } elseif (($ct -eq [System.Windows.Automation.ControlType]::Edit -or $ct -eq [System.Windows.Automation.ControlType]::ComboBox) -and -not $hasReadOnlyValue) {
+                        $isEditable = $true
+                        break
+                    } elseif ($ct -eq [System.Windows.Automation.ControlType]::Document) {
+                        # CRITICAL: Full Chrome webpage root is ControlType.Document with TextPattern=true!
+                        # Only accept compact embedded rich-text editors (height <= 340px), NEVER full-viewport page documents!
+                        $focusRect = $node.Current.BoundingRectangle
+                        $tpObj = $null
+                        $hasTextPattern = $node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tpObj)
+                        $isCompactCompose = (-not [double]::IsInfinity($focusRect.Width) -and $focusRect.Width -gt 40 -and $focusRect.Width -le 1250 -and $focusRect.Height -gt 14 -and $focusRect.Height -le 340)
+                        if ($isCompactCompose -and $hasTextPattern) {
+                            $isEditable = $true
+                            $isRichContentEditable = $true
+                            break
+                        }
+                    } elseif ($locType -match '(?i)(edit|text\s*box|textbox|rich\s*edit)') {
+                        $isEditable = $true
+                        $isRichContentEditable = $true
+                        break
+                    } elseif (
+                        $ct -ne [System.Windows.Automation.ControlType]::Button -and
+                        $ct -ne [System.Windows.Automation.ControlType]::Hyperlink -and
+                        $ct -ne [System.Windows.Automation.ControlType]::Text -and
+                        $node.Current.IsKeyboardFocusable -and
+                        ($nodeName -match '(?i)(^message\.{0,3}$|write\s+a\s+message|type\s+a\s+message|search|reply|comment|to:)') -and
+                        ($nodeName -notmatch '(?i)(start\s+a\s+chat|your\s+messages|send\s+a\s+message\s+to|new\s+message)')
+                    ) {
+                        $isEditable = $true
+                        $isRichContentEditable = $true
+                        break
+                    } else {
+                        # Lexical/DraftJS/ProseMirror contenteditable divs often report ControlType.Group/Pane with TextPattern + compact rect
+                        $tpObj2 = $null
+                        if (
+                            $ct -ne [System.Windows.Automation.ControlType]::Button -and
+                            $ct -ne [System.Windows.Automation.ControlType]::Hyperlink -and
+                            $ct -ne [System.Windows.Automation.ControlType]::Text -and
+                            $node.Current.IsKeyboardFocusable -and
+                            $node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tpObj2)
+                        ) {
+                            $nr = $node.Current.BoundingRectangle
+                            if (-not [double]::IsInfinity($nr.Width) -and $nr.Width -gt 40 -and $nr.Width -le 1250 -and $nr.Height -gt 14 -and $nr.Height -le 260) {
+                                $isEditable = $true
+                                $isRichContentEditable = $true
+                                break
+                            }
+                        }
                     }
-                } elseif ($focused.Current.IsKeyboardFocusable -and ($focused.Current.Name -match '(?i)(message|search|write|reply|comment|chat|to:)')) {
-                    $isEditable = $true
                 }
             }
         } catch {
@@ -703,8 +750,10 @@ switch ($Action.ToLower()) {
         if (![string]::IsNullOrEmpty($Text)) {
             [System.Windows.Forms.Clipboard]::SetText($Text)
             Start-Sleep -Milliseconds 40
-            [System.Windows.Forms.SendKeys]::SendWait("^a")
-            Start-Sleep -Milliseconds 50
+            if (-not $isRichContentEditable) {
+                [System.Windows.Forms.SendKeys]::SendWait("^a")
+                Start-Sleep -Milliseconds 50
+            }
             [System.Windows.Forms.SendKeys]::SendWait("^v")
         }
         if (![string]::IsNullOrEmpty($Key)) {
@@ -840,6 +889,167 @@ switch ($Action.ToLower()) {
                 message = "Window matching '$TargetWindow' not found"
             })
         }
+        break
+    }
+    "focusbrowsertab" {
+        [DesktopNative]::EnsureDpiAware()
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $fgHwnd = [DesktopNative]::GetForegroundWindow()
+        $allWins = [DesktopNative]::GetVisibleWindows()
+        $browserProcs = @("chrome", "msedge", "brave", "firefox", "opera")
+        if (-not [string]::IsNullOrWhiteSpace($TargetWindow)) {
+            $browserProcs = @($TargetWindow.ToLowerInvariant()) + ($browserProcs | Where-Object { $_ -ne $TargetWindow.ToLowerInvariant() })
+        }
+        $procMap = @{}
+        $browserWins = @()
+        foreach ($w in $allWins) {
+            $pidKey = [int]$w.Pid
+            if (-not $procMap.ContainsKey($pidKey)) {
+                $p = Get-Process -Id $pidKey -ErrorAction SilentlyContinue
+                $procMap[$pidKey] = if ($p) { $p.ProcessName.ToLowerInvariant() } else { "" }
+            }
+            $pn = $procMap[$pidKey]
+            $isBrowser = $false
+            foreach ($bp in $browserProcs) {
+                if ($pn -like "*$bp*") { $isBrowser = $true; break }
+            }
+            if ($isBrowser) {
+                $wr = New-Object DesktopNative+RECT
+                [DesktopNative]::GetWindowRect($w.Handle, [ref]$wr) | Out-Null
+                $wW = [int]($wr.Right - $wr.Left)
+                $wH = [int]($wr.Bottom - $wr.Top)
+                if ($wW -ge 120 -and $wH -ge 80) {
+                    $browserWins += [PSCustomObject]@{
+                        Handle = $w.Handle
+                        Pid = $pidKey
+                        ProcessName = $pn
+                        Title = $w.Title
+                        IsForeground = ($w.Handle -eq $fgHwnd)
+                    }
+                }
+            }
+        }
+
+        if ($browserWins.Count -eq 0) {
+            Write-JsonResult ([PSCustomObject]@{
+                success = $false
+                found = $false
+                tabMatched = $false
+                message = "No open browser window found"
+            })
+            break
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($SiteHint)) {
+            $needle = $SiteHint.ToLowerInvariant()
+            # 1. Fast path: any browser window whose active tab title already matches $SiteHint
+            $titleHit = $browserWins | Where-Object { $_.Title.ToLowerInvariant().Contains($needle) } | Select-Object -First 1
+            if ($titleHit) {
+                if (-not $titleHit.IsForeground) {
+                    Focus-WindowHandle $titleHit.Handle
+                }
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $true
+                    found = $true
+                    tabMatched = $true
+                    pid = $titleHit.Pid
+                    title = $titleHit.Title
+                    tabName = $titleHit.Title
+                    method = "window_title"
+                })
+                break
+            }
+
+            # 2. UIA TabItem scan across all open browser windows (finds background tabs in the SAME Chrome window!)
+            $tabCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::TabItem
+            )
+            $switched = $false
+            $matchedTitle = ""
+            $matchedTabName = ""
+            $matchedPid = 0
+            foreach ($bw in $browserWins) {
+                try {
+                    $root = [System.Windows.Automation.AutomationElement]::FromHandle($bw.Handle)
+                    if ($null -eq $root) { continue }
+                    $tabs = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+                    foreach ($tab in $tabs) {
+                        $tName = try { $tab.Current.Name } catch { "" }
+                        if ($tName -and $tName.ToLowerInvariant().Contains($needle)) {
+                            if (-not $bw.IsForeground) {
+                                Focus-WindowHandle $bw.Handle
+                                Start-Sleep -Milliseconds 80
+                            }
+                            $selObj = $null
+                            if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selObj)) {
+                                ([System.Windows.Automation.SelectionItemPattern]$selObj).Select()
+                                $switched = $true
+                            } else {
+                                $rect = $tab.Current.BoundingRectangle
+                                if ($rect.Width -gt 4 -and $rect.Height -gt 4) {
+                                    $cx = [int]($rect.Left + ($rect.Width / 2))
+                                    $cy = [int]($rect.Top + ($rect.Height / 2))
+                                    [DesktopNative]::SetCursorPos($cx, $cy) | Out-Null
+                                    [DesktopNative]::mouse_event([DesktopNative]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                                    [DesktopNative]::mouse_event([DesktopNative]::MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                                    $switched = $true
+                                }
+                            }
+                            if ($switched) {
+                                $matchedTitle = $bw.Title
+                                $matchedTabName = $tName
+                                $matchedPid = $bw.Pid
+                                break
+                            }
+                        }
+                    }
+                } catch {}
+                if ($switched) { break }
+            }
+
+            if ($switched) {
+                Start-Sleep -Milliseconds 90
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $true
+                    found = $true
+                    tabMatched = $true
+                    pid = $matchedPid
+                    title = $matchedTitle
+                    tabName = $matchedTabName
+                    method = "uia_tab_select"
+                })
+            } else {
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $false
+                    found = $true
+                    tabMatched = $false
+                    message = "No open browser tab matching '$SiteHint' found"
+                })
+            }
+            break
+        }
+
+        # No SiteHint: prefer a non-Creater-AI browser window first so generic commands don't hit the Web UI window if another exists
+        $nonUiWin = $browserWins | Where-Object {
+            $_.Title -notmatch 'Creater AI|localhost:3000'
+        } | Select-Object -First 1
+        $chosen = if ($nonUiWin) { $nonUiWin } else {
+            ($browserWins | Where-Object { $_.IsForeground } | Select-Object -First 1)
+        }
+        if (-not $chosen) { $chosen = $browserWins | Select-Object -First 1 }
+        if (-not $chosen.IsForeground) {
+            Focus-WindowHandle $chosen.Handle
+        }
+        Write-JsonResult ([PSCustomObject]@{
+            success = $true
+            found = $true
+            tabMatched = $true
+            pid = $chosen.Pid
+            title = $chosen.Title
+            tabName = $chosen.Title
+            method = "active_browser"
+        })
         break
     }
     "inspectbrowser" {
@@ -1350,6 +1560,21 @@ switch ($Action.ToLower()) {
             }
 
             if (-not [string]::IsNullOrEmpty($verifyError)) {
+                if ($typedChars -gt 0 -and $afterCompact.Length -gt 0) {
+                    Write-JsonResult ([PSCustomObject]@{
+                        success = $true
+                        partialSuccess = $true
+                        found = $true
+                        action = "writeapp"
+                        method = "sendinput_direct"
+                        title = $matchWin.Title
+                        textLength = $totalChars
+                        typedChars = $typedChars
+                        verified = $false
+                        warning = $verifyError
+                    })
+                    break
+                }
                 Write-JsonResult ([PSCustomObject]@{
                     success = $false
                     found = $true
@@ -2082,6 +2307,77 @@ switch ($Action.ToLower()) {
                 continue
             }
 
+            if ($actLower -eq "batch") {
+                $batchSteps = if ($req.params -and $req.params.Steps) { @($req.params.Steps) } else { @() }
+                $stepResults = @()
+                $batchOk = $true
+                $batchErr = $null
+                $completedCount = 0
+
+                foreach ($step in $batchSteps) {
+                    $stepAct = if ($null -ne $step.action) { [string]$step.action } else { "" }
+                    if ([string]::IsNullOrWhiteSpace($stepAct)) { continue }
+                    $stepActLower = $stepAct.ToLowerInvariant()
+
+                    if ($stepActLower -eq "sleep" -or $stepActLower -eq "wait") {
+                        $ms = if ($step.params -and $step.params.SleepMs) { [int]$step.params.SleepMs } else { 150 }
+                        Start-Sleep -Milliseconds ([Math]::Min([Math]::Max($ms, 10), 5000))
+                        $stepResults += [PSCustomObject]@{ success = $true; action = "sleep"; sleptMs = $ms }
+                        $completedCount++
+                        continue
+                    }
+
+                    try {
+                        $subParams = @{ Action = $stepAct }
+                        if ($null -ne $step.params) {
+                            foreach ($prop in $step.params.PSObject.Properties) {
+                                if ($null -ne $prop.Value) {
+                                    $subParams[$prop.Name] = $prop.Value
+                                }
+                            }
+                        }
+                        $subRaw = (& $PSCommandPath @subParams) -join "`n"
+                        $subRes = $null
+                        if ($subRaw -match '__CREATER_B64__([\s\S]*?)__END__') {
+                            $subB64 = $Matches[1] -replace '\s+', ''
+                            $subJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($subB64))
+                            $subRes = $subJson | ConvertFrom-Json
+                        } else {
+                            $subRes = [PSCustomObject]@{ success = $false; action = $stepAct; error = "No structured output from batch step '$stepAct'" }
+                        }
+                        $stepResults += $subRes
+                        if ($subRes.success -eq $true) {
+                            $completedCount++
+                        } else {
+                            $batchOk = $false
+                            $batchErr = if ($subRes.error) { [string]$subRes.error } else { "Batch step '$stepAct' failed" }
+                            break
+                        }
+                    } catch {
+                        $batchOk = $false
+                        $batchErr = $_.Exception.Message
+                        $stepResults += [PSCustomObject]@{ success = $false; action = $stepAct; error = $batchErr }
+                        break
+                    }
+                }
+
+                $batchObj = [PSCustomObject]@{
+                    id = $reqId
+                    result = [PSCustomObject]@{
+                        success = $batchOk
+                        action = "batch"
+                        completed = $completedCount
+                        total = $batchSteps.Count
+                        results = $stepResults
+                        error = $batchErr
+                    }
+                }
+                $batchB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(($batchObj | ConvertTo-Json -Depth 7 -Compress)))
+                [Console]::Out.WriteLine("__CREATER_RPC__" + $batchB64 + "__END__")
+                [Console]::Out.Flush()
+                continue
+            }
+
             try {
                 $invokeParams = @{ Action = $act }
                 if ($null -ne $req.params) {
@@ -2126,6 +2422,95 @@ switch ($Action.ToLower()) {
             }
         }
         break
+    }
+    "uiasetvalue" {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        try {
+            $targetEl = $null
+            if (-not [string]::IsNullOrWhiteSpace($TargetWindow)) {
+                $fgHwnd = [DesktopNative]::GetForegroundWindow()
+                $root = if ($fgHwnd -ne [IntPtr]::Zero) { [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd) } else { [System.Windows.Automation.AutomationElement]::RootElement }
+                $cond = [System.Windows.Automation.Condition]::TrueCondition
+                $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                $needle = $TargetWindow.ToLowerInvariant()
+                foreach ($el in $all) {
+                    $nm = try { $el.Current.Name } catch { "" }
+                    if ($nm -and $nm.ToLowerInvariant().Contains($needle)) {
+                        $vpCheck = $null
+                        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpCheck)) {
+                            $targetEl = $el
+                            break
+                        }
+                    }
+                }
+            }
+            if ($null -eq $targetEl) {
+                $targetEl = [System.Windows.Automation.AutomationElement]::FocusedElement
+            }
+            $vpObj = $null
+            if ($null -ne $targetEl -and $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
+                ([System.Windows.Automation.ValuePattern]$vpObj).SetValue($Text)
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $true
+                    action = "uiasetvalue"
+                    method = "UIA_ValuePattern"
+                    textLength = $Text.Length
+                })
+            } else {
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $false
+                    action = "uiasetvalue"
+                    error = "No UIA element supporting ValuePattern found"
+                })
+            }
+        } catch {
+            Write-JsonResult ([PSCustomObject]@{
+                success = $false
+                action = "uiasetvalue"
+                error = $_.Exception.Message
+            })
+        }
+    }
+    "uiainvoke" {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        try {
+            $fgHwnd = [DesktopNative]::GetForegroundWindow()
+            $root = if ($fgHwnd -ne [IntPtr]::Zero) { [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd) } else { [System.Windows.Automation.AutomationElement]::RootElement }
+            $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $needle = if ($TargetWindow) { $TargetWindow.ToLowerInvariant() } else { "" }
+            $invoked = $false
+            foreach ($el in $all) {
+                $nm = try { $el.Current.Name } catch { "" }
+                if ($nm -and $nm.ToLowerInvariant().Contains($needle)) {
+                    $ipObj = $null
+                    if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ipObj)) {
+                        ([System.Windows.Automation.InvokePattern]$ipObj).Invoke()
+                        $invoked = $true
+                        break
+                    }
+                }
+            }
+            if ($invoked) {
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $true
+                    action = "uiainvoke"
+                    method = "UIA_InvokePattern"
+                    target = $TargetWindow
+                })
+            } else {
+                Write-JsonResult ([PSCustomObject]@{
+                    success = $false
+                    action = "uiainvoke"
+                    error = "No invokable UIA control matching '$TargetWindow' found"
+                })
+            }
+        } catch {
+            Write-JsonResult ([PSCustomObject]@{
+                success = $false
+                action = "uiainvoke"
+                error = $_.Exception.Message
+            })
+        }
     }
     default {
         Write-JsonResult ([PSCustomObject]@{

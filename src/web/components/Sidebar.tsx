@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { 
   Activity, 
+  Blocks,
   Cpu, 
   Database, 
   Heart, 
@@ -11,7 +12,6 @@ import {
   Zap,
   Battery
 } from "lucide-react";
-import { getStatusAction } from "@/app/actions";
 import { cn } from "@/lib/utils";
 
 interface SidebarMetrics {
@@ -29,13 +29,46 @@ export default function Sidebar({ activeTab, setActiveTab }: { activeTab: string
   const [metrics, setMetrics] = useState<SidebarMetrics | null>(null);
 
   useEffect(() => {
-    const fetchData = async () => {
-      const res = await getStatusAction();
-      if (res.success && res.data) setMetrics(res.data);
+    let mounted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const scheduleNext = () => {
+      if (!mounted) return;
+      timer = setTimeout(fetchData, 15000);
     };
+
+    const fetchData = async () => {
+      if (!mounted) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleNext();
+        return;
+      }
+      controller = new AbortController();
+      try {
+        const response = await fetch("/api/status", {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const res = await response.json();
+          if (mounted && res?.success && res.data) setMetrics(res.data);
+        }
+      } catch {
+        // Ignore transient polling/abort interruptions
+      } finally {
+        controller = null;
+        scheduleNext();
+      }
+    };
+
     fetchData();
-    const timer = setInterval(fetchData, 10000);
-    return () => clearInterval(timer);
+    return () => {
+      mounted = false;
+      if (timer) clearTimeout(timer);
+      controller?.abort();
+    };
   }, []);
 
   return (
@@ -60,6 +93,12 @@ export default function Sidebar({ activeTab, setActiveTab }: { activeTab: string
           label="Chat" 
           active={activeTab === "Chat"} 
           onClick={() => setActiveTab("Chat")}
+        />
+        <NavItem 
+          icon={<Blocks size={20} />} 
+          label="Skills" 
+          active={activeTab === "Skills"} 
+          onClick={() => setActiveTab("Skills")}
         />
         <NavItem 
           icon={<Database size={20} />} 

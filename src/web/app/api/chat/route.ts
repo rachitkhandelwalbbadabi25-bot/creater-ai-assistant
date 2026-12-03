@@ -1,29 +1,78 @@
-// Route updated for CUA native execution & autonomous social DOM operator
+// Route updated for CUA native execution, autonomous social DOM operator & session isolation
 import { processMessageStreaming } from "@graph/supervisor.js";
 import { initDatabase } from "@memory/db.js";
+import { loadPersistedSettings } from "@config/settings.js";
+import { startNewConversationSession } from "@memory/shortTerm.js";
+import { conversationStateEngine } from "../../../../conversation/state/ConversationStateEngine.js";
 import { startScheduler } from "@proactive/scheduler.js";
 
-// Ensure database and scheduler background loop are initialized in web runtime
-try {
-  initDatabase();
-  startScheduler();
-} catch {}
+// Ensure database, persisted cloud/model settings, and scheduler background loop are initialized lazily in web runtime
+let runtimeInitialized = false;
+function ensureWebRuntimeInitialized() {
+  if (runtimeInitialized) return;
+  runtimeInitialized = true;
+  try {
+    initDatabase();
+    loadPersistedSettings();
+    startScheduler();
+  } catch {}
+}
 
 export async function POST(req: Request) {
+  ensureWebRuntimeInitialized();
   try {
-    const { message } = await req.json();
+    const body = (await req.json()) as {
+      message?: string;
+      sessionId?: string;
+      action?: string;
+    };
+
+    if (body.action === "reset") {
+      const nextSessionId = startNewConversationSession("web", body.sessionId);
+      conversationStateEngine.resetSession("web", nextSessionId);
+      return new Response(JSON.stringify({ ok: true, sessionId: nextSessionId }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const message = body.message ?? "";
+    const sessionId = body.sessionId;
 
     const stream = new ReadableStream({
       async start(controller) {
-        try {
-          await processMessageStreaming(message, "web", (text: string) => {
+        let closed = false;
+        const safeEnqueue = (text: string) => {
+          if (closed || req.signal.aborted) return;
+          try {
             controller.enqueue(new TextEncoder().encode(text));
-          });
-          controller.close();
+          } catch {
+            closed = true;
+          }
+        };
+        const onAbort = () => {
+          closed = true;
+        };
+        req.signal.addEventListener("abort", onAbort, { once: true });
+
+        try {
+          await processMessageStreaming(message, "web", safeEnqueue, sessionId);
+          if (!closed) {
+            closed = true;
+            controller.close();
+          }
         } catch (error: unknown) {
           console.error("Streaming error:", error);
-          controller.error(error);
+          if (!closed) {
+            closed = true;
+            controller.error(error);
+          }
+        } finally {
+          req.signal.removeEventListener("abort", onAbort);
         }
+      },
+      cancel() {
+        // Client disconnected cleanly; stop enqueuing chunks
       },
     });
 

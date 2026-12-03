@@ -8,6 +8,12 @@ export interface AgentSharedContext {
   requestId: string;
   /** Identifier of the user who initiated the request */
   userId?: string;
+  /** Channel origin (web, tui, telegram, voice) */
+  channel?: "tui" | "telegram" | "voice" | "web";
+  /** Isolated conversation session ID */
+  sessionId?: string;
+  /** Optional streaming callback for live Manus-style step progress */
+  onProgress?: (token: string) => void;
   /** Execution mode: legacy or multi‑agent */
   executionMode: "legacy" | "multi-agent";
   /** Snapshot of relevant memory data (populated by Memory Agent) */

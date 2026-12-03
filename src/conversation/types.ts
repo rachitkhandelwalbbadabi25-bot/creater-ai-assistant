@@ -94,11 +94,46 @@ export interface ActiveContext {
   relevance: number;
 }
 
+export type ConversationalLanguageMode =
+  | "english_latin"
+  | "hinglish_latin"
+  | "hindi_devanagari";
+
+export type ConversationalScript = "latin" | "devanagari";
+
+export interface InputAnalysis {
+  rawText: string;
+  normalizedText: string;
+  detectedLanguage: ConversationalLanguageMode;
+  effectiveLanguage: ConversationalLanguageMode;
+  script: ConversationalScript;
+  languageConfidence: number;
+  explicitLanguageSwitch?: ConversationalLanguageMode;
+  isComplaint: boolean;
+  isFollowUpQuestion: boolean;
+  isTopicResumption: boolean;
+  extractedCondition?: string;
+  extractedTopic?: string;
+}
+
 export interface ConversationState {
   turnId: string;
   userId: string;
+  sessionId?: string;
   lastMessage: UserMessage;
   intent?: Intent;
+
+  // --- Language & Script Consistency ---
+  preferredLanguage?: ConversationalLanguageMode;
+  preferredScript?: ConversationalScript;
+
+  // --- Active User Context & Complaint Recovery ---
+  activeCondition?: string;
+  userContextNotes?: string[];
+  lastUnresolvedQuestion?: string;
+  lastAssistantResponse?: string;
+  lastDefectiveResponse?: string;
+  needsComplaintRecovery?: boolean;
 
   // --- Extended tracking fields (optional, ready for Phase‑2) ---
   topicState?: TopicState;

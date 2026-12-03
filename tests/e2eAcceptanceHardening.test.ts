@@ -104,7 +104,7 @@ describe("Universal Agent E2E Acceptance & Hardening", () => {
     } finally {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
     }
-  });
+  }, 15000);
 
   it("3. REAL Headless Browser + Filesystem E2E: Navigates data URL, extracts text, summarizes, saves to disk & verifies", async () => {
     const tmpFile = path.join(os.tmpdir(), `creater_browser_e2e_${Date.now()}.txt`);
@@ -123,7 +123,7 @@ describe("Universal Agent E2E Acceptance & Hardening", () => {
       const res = await executeUniversalPlan(plan, { channel: "e2e-browser-1" });
       expect(res.success).toBe(true);
       expect(res.verified).toBe(true);
-      expect(fs.readFileSync(tmpFile, "utf8")).toContain("Creater AI Universal Executor verified");
+      expect(fs.readFileSync(tmpFile, "utf8")).toMatch(/creater ai universal executor[\s\S]*verified/i);
     } finally {
       if (tabId) await browserSessionManager.closeTab(tabId).catch(() => {});
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);

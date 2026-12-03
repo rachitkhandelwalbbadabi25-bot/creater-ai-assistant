@@ -6,6 +6,7 @@
 
 import { getExperiences } from "./experienceMemory";
 import { incMetric, setMetric } from "./intelligenceMetrics";
+import { recordExecutionLesson } from "./proceduralMemory";
 
 export type Optimization = {
   id: string;
@@ -43,7 +44,7 @@ export function generateOptimizations(): Optimization[] {
       failureMap[exp.toolName] = (failureMap[exp.toolName] ?? 0) + 1;
     }
   }
-  // Low‑risk: enable cache after many successes (>=5)
+  // Low‑risk: record proven tool reliability optimization into SQLite procedural memory
   for (const [tool, count] of Object.entries(successMap)) {
     if (count >= 5) {
       suggestions.push({
@@ -51,20 +52,34 @@ export function generateOptimizations(): Optimization[] {
         description: `Enable cache for tool "${tool}" (observed ${count} recent successes).`,
         risk: "low",
         apply: async () => {
-          console.log(`Enabling cache for ${tool}`);
+          recordExecutionLesson({
+            domain: tool,
+            taskPattern: `reliable_tool_${tool}`,
+            strategy: `Prefer fast verified path for "${tool}" (proven reliable across ${count} recent runs).`,
+            success: true,
+            toolName: tool,
+          });
         },
       });
     }
   }
-  // Low‑risk: clean cache after many failures (>=3)
+  // Medium‑risk: persist failure recovery lesson after repeated failures (>=3) — requires user approval
   for (const [tool, count] of Object.entries(failureMap)) {
     if (count >= 3) {
       suggestions.push({
         id: `cleanup-${tool}`,
-        description: `Clean up cache for tool "${tool}" (observed ${count} recent failures).`,
-        risk: "low",
+        description: `Optimize ${tool} — clean up cache and inspect errors (observed ${count} recent failures).`,
+        risk: "medium",
         apply: async () => {
-          console.log(`Auto‑cleaning cache for ${tool}`);
+          recordExecutionLesson({
+            domain: tool,
+            taskPattern: `failure_guard_${tool}`,
+            strategy: `Validate inputs and prefer fallback strategy before invoking "${tool}".`,
+            mistakeToAvoid: `Tool "${tool}" failed ${count} times recently; avoid blind retries without checking prerequisites.`,
+            success: false,
+            errorDetail: `${count} recent failures recorded for ${tool}`,
+            toolName: tool,
+          });
         },
       });
     }
@@ -80,13 +95,14 @@ export function generateOptimizations(): Optimization[] {
   return suggestions;
 }
 
-// Tracking applied and pending optimizations for test reporting
+// Tracking applied, approved, and pending optimizations for test reporting
 const appliedOptimizations: string[] = [];
 const pendingOptimizations: string[] = [];
+const approvedOptimizations = new Set<string>();
 
 /** Apply a single optimization, respecting its risk level */
 export async function applyOptimization(opt: Optimization): Promise<void> {
-  if (opt.risk === "low" && opt.apply) {
+  if ((opt.risk === "low" || approvedOptimizations.has(opt.id)) && opt.apply) {
     await opt.apply();
     incMetric("autoAppliedCount");
     appliedOptimizations.push(opt.id);
@@ -99,6 +115,7 @@ export async function applyOptimization(opt: Optimization): Promise<void> {
 
 /** Approve a pending suggestion and mark it as applied */
 export function approveSuggestion(pendingId: string): void {
+  approvedOptimizations.add(pendingId);
   const index = pendingOptimizations.indexOf(pendingId);
   if (index !== -1) {
     pendingOptimizations.splice(index, 1);

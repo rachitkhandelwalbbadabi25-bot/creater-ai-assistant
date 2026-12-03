@@ -12,16 +12,27 @@ import { indexInteractiveElements, type DomSnapshot } from "./domIndexer.js";
 import {
   primitiveClick,
   primitiveType,
+  primitiveSelect,
+  primitiveCheck,
+  primitiveUpload,
   primitivePress,
   primitiveScroll,
   primitiveGoto,
+  executeBrowserBatch,
+  type BrowserBatchAction,
   type PrimitiveExecutionResult,
 } from "./browserPrimitives.js";
+import {
+  buildDeterministicFormBatch,
+  buildBrowserActionJsonSchema,
+  findUnfilledRequiredFields,
+} from "./localFormEngine.js";
 import { chat, type ChatMessage } from "../../llm/client.js";
 import { Models } from "../../config/models.js";
 import { openUrlInBrowser } from "../../tools/laptop/launcher.js";
 import {
   focusDesktopWindow,
+  focusDesktopBrowserTab,
   clickDesktop,
   pressDesktopKey,
   inspectDesktopBrowserSurface,
@@ -30,6 +41,18 @@ import {
   type DesktopSurfaceElement,
 } from "../../tools/laptop/desktopControl.js";
 import { createLogger } from "@utils/logger.js";
+import {
+  recordExecutionLesson,
+  retrieveRelevantLessons,
+  formatLessonsForPrompt,
+} from "../../intelligence/proceduralMemory.js";
+import {
+  findSemanticSkill,
+  compileSkillReplayBatch,
+  recordSemanticSkill,
+  markSemanticSkillOutcome,
+  type SemanticSkillStep,
+} from "../../intelligence/semanticSkillReplay.js";
 
 const log = createLogger("mcp/browser/universalWebOperator");
 
@@ -53,13 +76,13 @@ export interface AutonomousWebTaskRequest {
 
 export interface WebActionStep {
   step: number;
-  action: "click" | "type" | "press" | "scroll" | "goto" | "finish";
+  action: "click" | "fill" | "type" | "select" | "check" | "upload" | "press" | "scroll" | "goto" | "wait" | "finish";
   target?: string;
   text?: string;
   reason: string;
   result?: string;
   confidence?: number;
-  decisionSource?: "heuristic" | "llm" | "recovery";
+  decisionSource?: "heuristic" | "llm" | "recovery" | "deterministic";
 }
 
 export interface AutonomousWebTaskResult {
@@ -97,11 +120,147 @@ export interface StructuredWebGoal {
 function normalizePlatformName(raw: string): string {
   const lower = raw.toLowerCase().trim();
   if (lower === "linkedln" || lower === "linkdin" || lower === "linkedin") return "linkedin";
-  if (lower === "insta" || lower === "ig" || lower === "instagram") return "instagram";
+  if (lower === "insta" || lower === "ig" || lower === "instagram" || lower === "instragram") return "instagram";
   if (lower === "wa" || lower === "whatsapp") return "whatsapp";
   if (lower === "tw" || lower === "twitter" || lower === "x") return "twitter";
   if (lower === "tg" || lower === "telegram") return "telegram";
+  if (lower === "dc" || lower === "discord") return "discord";
+  if (lower === "fb" || lower === "messenger") return "messenger";
+  if (lower === "slack") return "slack";
   return lower;
+}
+
+/**
+ * Detects whether a chat/inbox row label represents a group chat rather than a 1-on-1 individual DM.
+ * Handles Instagram, WhatsApp, LinkedIn, and Telegram patterns:
+ * - "Ojas, Rahul, Aman" / "Ojas, +2" / "Ojas and 3 others" / "Ojas & 2 others"
+ * - Explicit group markers ("group", "members", "participants", "people")
+ */
+export function isLikelyGroupChatLabel(label: string): boolean {
+  const clean = label.replace(/\s+/g, " ").trim();
+  if (!clean) return false;
+  if (/\b(?:group|members?|participants?|others?)\b/i.test(clean)) return true;
+  if (/[+&]\s*\d+\b/.test(clean)) return true;
+  if (/\band\s+\d+\s+other/i.test(clean)) return true;
+  // Comma between two person names/words (e.g. "Ojas, Rahul" or "Aman, Ojas") — ignore time commas like "Nov 30, 2026"
+  if (/[a-zA-Z]{2,}\s*,\s*[a-zA-Z]{2,}/.test(clean) && !/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+export interface RankedRecipientResult<T> {
+  best?: T;
+  bestScore: number;
+  isGroupMatch: boolean;
+  ambiguous: boolean;
+  onlyGroupFound: boolean;
+  candidateLabels: string[];
+}
+
+/**
+ * Ranks candidate conversation/contact elements for messaging so 1-on-1 individual DMs
+ * strictly beat group chats unless the user explicitly asked for a group chat.
+ */
+export function selectBestRecipientCandidate<T>(
+  candidates: T[],
+  getLabel: (item: T) => string,
+  recipient: string,
+  rawGoal: string,
+  getBonus?: (item: T) => number
+): RankedRecipientResult<T> {
+  const recipientLower = recipient.toLowerCase().trim();
+  const wantsGroup = /\b(?:group|grp|gc|channel|team)\b/i.test(rawGoal);
+
+  const scored: Array<{ item: T; score: number; label: string; isGroup: boolean }> = [];
+
+  for (const item of candidates) {
+    const rawLabel = getLabel(item).replace(/\s+/g, " ").trim();
+    const labelLower = rawLabel.toLowerCase();
+    if (!labelLower.includes(recipientLower)) continue;
+
+    // Extract primary header line (Instagram/WhatsApp rows often bundle "Name · Active 2h ago · You: hi")
+    const primarySegment = rawLabel.split(/[·\n|]/)[0]?.trim() || rawLabel;
+    const primaryLower = primarySegment.toLowerCase();
+    const isGroup = isLikelyGroupChatLabel(primarySegment) || isLikelyGroupChatLabel(rawLabel);
+
+    let score = 0;
+
+    // 1. Exact / strong individual name match
+    const strippedHandle = primaryLower.replace(/^@/, "");
+    if (strippedHandle === recipientLower) {
+      score += 120;
+    } else if (new RegExp(`^@?${recipientLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[._0-9]+|\\s+[a-z]+)?$`, "i").test(primaryLower)) {
+      score += 85;
+    } else if (primaryLower.startsWith(recipientLower)) {
+      score += 65;
+    } else if (new RegExp(`\\b${recipientLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(primaryLower)) {
+      score += 45;
+    } else {
+      score += 20;
+    }
+
+    // 2. Group chat penalty vs bonus
+    if (isGroup) {
+      score += wantsGroup ? 80 : -140;
+    } else if (!wantsGroup) {
+      score += 35;
+    }
+
+    // 3. Penalize message-preview/status rows over actual person header rows
+    if (/^(?:you:|sent\b|reacted\b|replied\b|active\b|seen\b)/i.test(primaryLower)) {
+      score -= 60;
+    }
+    if (rawLabel.length > 90) {
+      score -= 15;
+    }
+
+    if (getBonus) {
+      score += getBonus(item);
+    }
+
+    scored.push({ item, score, label: rawLabel.slice(0, 60), isGroup });
+  }
+
+  if (scored.length === 0) {
+    return { bestScore: -999, isGroupMatch: false, ambiguous: false, onlyGroupFound: false, candidateLabels: [] };
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored[0]!;
+  const nonGroupCandidates = scored.filter((s) => !s.isGroup);
+
+  // If user wants a 1-on-1 DM and ONLY group chats matched, flag onlyGroupFound so we never accidentally message a group
+  if (!wantsGroup && nonGroupCandidates.length === 0) {
+    return {
+      best: top.item,
+      bestScore: top.score,
+      isGroupMatch: true,
+      ambiguous: true,
+      onlyGroupFound: true,
+      candidateLabels: scored.slice(0, 4).map((s) => s.label),
+    };
+  }
+
+  // Check if two distinct non-group people are nearly tied (ambiguous recipient)
+  const secondNonGroup = nonGroupCandidates[1];
+  const topNonGroup = nonGroupCandidates[0];
+  const distinctTie =
+    !wantsGroup &&
+    topNonGroup &&
+    secondNonGroup &&
+    topNonGroup.label.toLowerCase() !== secondNonGroup.label.toLowerCase() &&
+    Math.abs(topNonGroup.score - secondNonGroup.score) <= 5 &&
+    topNonGroup.score < 130;
+
+  return {
+    best: top.item,
+    bestScore: top.score,
+    isGroupMatch: top.isGroup,
+    ambiguous: Boolean(distinctTie),
+    onlyGroupFound: false,
+    candidateLabels: scored.slice(0, 4).map((s) => s.label),
+  };
 }
 
 /**
@@ -145,16 +304,21 @@ export function parseStructuredWebGoal(goal: string): StructuredWebGoal {
   }
 
   // 2a. Messaging Pattern 1 (Explicit '-' or ':' separator) preserves exact message body
-  // e.g. "Send message to ojas on linkedin: how are you bro", "message ojas -hi"
-  const pMsgDelim = /(?:send\s+(?:a\s+)?message|message|dm|text|say)\s+(?:to\s+)?([a-zA-Z0-9_.\s]+?)(?:\s+on\s+[a-zA-Z0-9_.-]+)?\s*[-:]\s*(.+)$/i.exec(
-    body.trim()
-  );
+  // e.g. "Send message to ojas on linkedin: how are you bro", "message ojas -hi", "send message tu krishna: hey"
+  const INVALID_MSG_RECIPIENTS = new Set([
+    "to", "tu", "too", "ko", "on", "in", "pe", "par", "me", "mein", "a", "an", "the", "message", "msg", "dm", "text", "send",
+  ]);
+  const pMsgDelim =
+    /(?:send\s+(?:a\s+)?(?:message|msg)|message|msg|dm|text|say)\s+(?:(?:to|tu|too|ko)\s+)?([a-zA-Z0-9_.\s]+?)(?:\s+(?:on|in|pe|par)\s+[a-zA-Z0-9_.-]+)?\s*[-:]\s*(.+)$/i.exec(
+      body.trim()
+    );
   if (pMsgDelim && pMsgDelim[1] && pMsgDelim[2]) {
     const recipient = pMsgDelim[1]
-      .replace(/\s+on\s+(?:linkedin|linkedln|instagram|insta|whatsapp|twitter|x|telegram)$/i, "")
+      .replace(/^(?:to|tu|too|ko)\s+/i, "")
+      .replace(/\s+(?:on|in|pe|par)\s+(?:linkedin|linkedln|instagram|insta|whatsapp|twitter|x|telegram|discord|messenger|slack)$/i, "")
       .trim();
     const message = pMsgDelim[2].trim();
-    if (recipient && message) {
+    if (recipient && message && !INVALID_MSG_RECIPIENTS.has(recipient.toLowerCase())) {
       return {
         rawGoal,
         ...(platform ? { platform } : {}),
@@ -165,20 +329,43 @@ export function parseStructuredWebGoal(goal: string): StructuredWebGoal {
     }
   }
 
-  // Strip trailing conversational filler for non-delimited natural commands
-  const cleanedBody = body.replace(/(?:\s+(?:for\s+me|right\s+now|now|please|bro|yaar))+$/i, "").trim();
+  // 2a-hi. Hinglish SOV messaging: "<platform> pe <recipient> ko message bhej <message>" / "<recipient> ko msg kar de <message>"
+  const pMsgHinglish =
+    /^(?:(?:linkedin|linkedln|instagram|insta|whatsapp|wa|twitter|x|telegram|discord|messenger|slack)\s+(?:pe|par|me|mein|on)\s+)?([a-zA-Z0-9_.]+)\s+ko\s+(?:message|msg|dm|text)\s+(?:bhej\s*de|bhej\s*do|bhejo|bhej|kar\s*de|kar\s*do|karo|kar|send)\s*(?:[-:]\s*|ki\s+|that\s+)?["']?(.+?)["']?$/i.exec(
+      body.trim()
+    );
+  if (pMsgHinglish && pMsgHinglish[1] && pMsgHinglish[2]) {
+    const recipient = pMsgHinglish[1].trim();
+    const message = pMsgHinglish[2].trim();
+    if (recipient && message && !INVALID_MSG_RECIPIENTS.has(recipient.toLowerCase())) {
+      return {
+        rawGoal,
+        ...(platform ? { platform } : {}),
+        intent: "message",
+        recipient,
+        message,
+      };
+    }
+  }
 
   // 2b. Messaging Pattern 2 ("say/send/write/text/wish <message> to <recipient>"):
   // e.g. "say hello to ojas", "send good morning to mom"
-  const pMsgSayTo = /^(?:please\s+)?(?:say|send|write|text|wish)\s+["']?(.+?)["']?\s+to\s+([a-zA-Z0-9_.\s]+?)(?:\s+on\s+[a-zA-Z0-9_.-]+)?$/i.exec(
-    cleanedBody
-  );
+  const cleanedBodyForSayTo = body.replace(/(?:\s+(?:for\s+me|right\s+now|now|please))+$/i, "").trim();
+  const pMsgSayTo =
+    /^(?:please\s+)?(?:say|send|write|text|wish)\s+["']?(.+?)["']?\s+(?:to|tu|too)\s+([a-zA-Z0-9_.\s]+?)(?:\s+(?:on|in|pe|par)\s+[a-zA-Z0-9_.-]+)?$/i.exec(
+      cleanedBodyForSayTo
+    );
   if (pMsgSayTo && pMsgSayTo[1] && pMsgSayTo[2]) {
     const candidateMessage = pMsgSayTo[1].trim();
     const recipient = pMsgSayTo[2]
-      .replace(/\s+on\s+(?:linkedin|linkedln|instagram|insta|whatsapp|twitter|x|telegram)$/i, "")
+      .replace(/\s+(?:on|in|pe|par)\s+(?:linkedin|linkedln|instagram|insta|whatsapp|twitter|x|telegram|discord|messenger|slack)$/i, "")
       .trim();
-    if (!/^(?:a\s+)?(?:message|dm|text)$/i.test(candidateMessage) && candidateMessage && recipient) {
+    if (
+      !/^(?:a\s+)?(?:message|msg|dm|text)$/i.test(candidateMessage) &&
+      candidateMessage &&
+      recipient &&
+      !INVALID_MSG_RECIPIENTS.has(recipient.toLowerCase())
+    ) {
       return {
         rawGoal,
         ...(platform ? { platform } : {}),
@@ -189,15 +376,17 @@ export function parseStructuredWebGoal(goal: string): StructuredWebGoal {
     }
   }
 
-  // 2c. Messaging Pattern 3 ("tell/ask/dm/message <recipient> <message>"):
-  // e.g. "tell rahul i am coming", "dm ojas hey bro", "message ojas that meeting is at 5"
-  const pMsgTell = /^(?:please\s+)?(?:tell|ask|dm|(?:send\s+(?:a\s+)?message|message|text)(?:\s+to)?)\s+([a-zA-Z0-9_]+)\s+(?:that\s+|saying\s+|to\s+)?["']?(.+?)["']?$/i.exec(
-    cleanedBody
-  );
+  // 2c. Messaging Pattern 3 ("tell/ask/dm/send message [to|tu|too] <recipient> <message>"):
+  // e.g. "send message tu krishna kase ha tu bhai", "dm ojas hey bro", "message rahul kal milte hain"
+  // Note: preserve trailing "bro"/"bhai" inside the message body!
+  const pMsgTell =
+    /^(?:please\s+)?(?:tell|ask|dm|(?:send\s+(?:a\s+)?(?:message|msg)|message|msg|text)(?:\s+(?:to|tu|too|ko))?)\s+([a-zA-Z0-9_.]+)\s+(?:(?:ko|that|saying)\s+)?["']?(.+?)["']?$/i.exec(
+      body.trim()
+    );
   if (pMsgTell && pMsgTell[1] && pMsgTell[2]) {
     const recipient = pMsgTell[1].trim();
     const message = pMsgTell[2].trim();
-    if (recipient && message) {
+    if (recipient && message && !INVALID_MSG_RECIPIENTS.has(recipient.toLowerCase())) {
       return {
         rawGoal,
         ...(platform ? { platform } : {}),
@@ -207,6 +396,9 @@ export function parseStructuredWebGoal(goal: string): StructuredWebGoal {
       };
     }
   }
+
+  // Strip trailing conversational filler for non-messaging search/form/interact commands
+  const cleanedBody = body.replace(/(?:\s+(?:for\s+me|right\s+now|now|please|bro|yaar))+$/i, "").trim();
 
   // 3. Search Patterns
   const pSearch = /^(?:please\s+)?(?:search(?:\s+for)?|find|lookup|look\s+up)\s+(.+)$/i.exec(cleanedBody);
@@ -219,10 +411,14 @@ export function parseStructuredWebGoal(goal: string): StructuredWebGoal {
     };
   }
 
-  // 3b. Form Filling & Job Application Patterns
-  if (/\b(?:fill(?:\s+out|\s+in)?\s+(?:the\s+)?form|apply\s+for\s+|submit\s+application|fill\s+application)\b/i.test(cleanedBody)) {
+  // 3b. Form Filling & Job Application Patterns (English + Hinglish)
+  if (
+    /\b(?:fill(?:\s+out|\s+in)?(?:\s+[a-z0-9_-]+){0,4}\s+(?:form|application)|form\s+bhar|apply\s+for\s+|submit\s+application)\b/i.test(
+      cleanedBody
+    )
+  ) {
     const formFields: Record<string, string> = {};
-    const kvRegex = /\b([a-zA-Z][a-zA-Z0-9_\s]{1,24})\s*[=:]\s*["']?([^,"';\n]+)["']?/g;
+    const kvRegex = /\b([a-zA-Z][a-zA-Z0-9_]{1,24})\s*=\s*["']?([^,"';\n]+)["']?/g;
     let kvMatch: RegExpExecArray | null;
     while ((kvMatch = kvRegex.exec(cleanedBody)) !== null) {
       const k = kvMatch[1].trim().toLowerCase();
@@ -314,8 +510,13 @@ export function inferTargetUrl(goal: string): string {
     return "https://internshala.com/";
   }
   if (parsed.platform === "whatsapp" || lower.includes("whatsapp")) return "https://web.whatsapp.com/";
+  if (parsed.platform === "telegram" || lower.includes("telegram")) return "https://web.telegram.org/";
+  if (parsed.platform === "discord" || lower.includes("discord")) return "https://discord.com/channels/@me";
+  if (parsed.platform === "messenger" || lower.includes("messenger")) return "https://www.messenger.com/";
   if (parsed.platform === "github" || lower.includes("github")) return "https://www.github.com/";
-  if (parsed.platform === "twitter" || lower.includes("twitter") || lower.includes(" x ")) return "https://x.com/";
+  if (parsed.platform === "twitter" || lower.includes("twitter") || lower.includes(" x ")) {
+    return parsed.intent === "message" ? "https://x.com/messages" : "https://x.com/";
+  }
   if (lower.includes("youtube")) return "https://www.youtube.com/";
   if (parsed.platform === "amazon" || lower.includes("amazon")) return "https://www.amazon.com/";
   if (parsed.platform === "reddit" || lower.includes("reddit")) return "https://www.reddit.com/";
@@ -468,20 +669,27 @@ function heuristicDecision(
       );
     });
 
-    const recipientEl = snapshot.elements.find(
+    const recipientCandidates = snapshot.elements.filter(
       (el) =>
         el.name.toLowerCase().includes(recipientLower) &&
         el.tag !== "input" &&
         el.tag !== "textarea"
     );
+    const rankedDomRecipient = selectBestRecipientCandidate(
+      recipientCandidates,
+      (el) => el.name,
+      parsed.recipient,
+      parsed.rawGoal
+    );
+    const recipientEl = rankedDomRecipient.best;
     const hasClickedRecipient = history.some((h) => h.action === "click");
 
-    // 2. Click recipient thread before typing message
-    if (recipientEl && !hasClickedRecipient) {
+    // 2. Click 1-on-1 recipient thread before typing message (never blindly click a group chat)
+    if (recipientEl && !hasClickedRecipient && !rankedDomRecipient.onlyGroupFound && !rankedDomRecipient.ambiguous) {
       return {
         action: "click",
         target: recipientEl.ref,
-        reason: `Selecting conversation for "${parsed.recipient}" [${recipientEl.ref}].`,
+        reason: `Selecting 1-on-1 conversation for "${parsed.recipient}" [${recipientEl.ref}] ("${recipientEl.name.slice(0, 40)}").`,
       };
     }
 
@@ -576,68 +784,117 @@ function heuristicDecision(
 /**
  * Queries the LLM to decide the next atomic browser action given the current page DOM.
  */
+interface PlannedWebBatchDecision {
+  done: boolean;
+  reason: string;
+  actions: BrowserBatchAction[];
+  decisionSource: "llm" | "heuristic";
+}
+
+// Static KV-cache-friendly system prompt (identical prefix across turns for fast Ollama prompt-cache hits)
+const STATIC_BROWSER_SYSTEM_PROMPT = `You are Creater AI's Autonomous Browser Operator.
+Return strict JSON matching the schema: {"actions": [...], "reason": "..."}.
+Rules:
+1. Pick exact element refs from CONTROLS (e.g. "@e3"). Read each control's label carefully!
+2. Batch independent form fills/selects/checks in one turn. Stop before a click that navigates.
+3. Use "fill" (never presses Enter) for form inputs; "click" for buttons/links; "select" for dropdowns.
+4. Check PREVIOUS: if the goal action already succeeded in PREVIOUS, return {"actions":[{"action":"finish","target":"Enter"}],"reason":"done"}.`;
+
 async function decideNextAction(
   snapshot: DomSnapshot,
   goal: string,
-  history: WebActionStep[]
-): Promise<{ action: "click" | "type" | "press" | "scroll" | "goto" | "finish"; target?: string; text?: string; reason: string }> {
+  history: WebActionStep[],
+  formData?: Record<string, string>,
+  unfilledRequiredNote?: string
+): Promise<PlannedWebBatchDecision> {
   try {
     const parsedGoal = parseStructuredWebGoal(goal);
+    const lessonsBlock = formatLessonsForPrompt(retrieveRelevantLessons(goal, parsedGoal.platform, 2));
     const structuredHint =
       parsedGoal.intent === "message" && parsedGoal.recipient && parsedGoal.message
-        ? `\nSTRUCTURED GOAL: Intent=MESSAGE | Recipient="${parsedGoal.recipient}" | Message="${parsedGoal.message}"\nSteps: 1) Search/select "${parsedGoal.recipient}" 2) Type "${parsedGoal.message}" into message input 3) Send/Finish.\n`
+        ? `\nINTENT: MESSAGE | Recipient="${parsedGoal.recipient}" | Message="${parsedGoal.message}" (1-on-1 DM only, never group unless asked).`
         : "";
+    const formHint =
+      formData && Object.keys(formData).length > 0
+        ? `\nFORM DATA: ${JSON.stringify(formData)}`
+        : "";
+    const reqHint = unfilledRequiredNote ? `\nWARNING: ${unfilledRequiredNote}` : "";
 
     const historyText =
       history.length > 0
-        ? history.map((h, i) => `Step ${i + 1}: ${h.action}(${h.target || ""}) -> ${h.result || "done"}`).join("\n")
-        : "(No previous steps)";
+        ? history
+            .slice(-6)
+            .map((h, i) => `${i + 1}. ${h.action}(${h.target || ""}) -> ${h.result || "ok"}`)
+            .join("\n")
+        : "(none)";
 
-    const systemPrompt = `You are Creater AI's Universal Autonomous Browser Operator (like Manus AI & OpenHuman).
-Your objective: Achieve the user's goal by deciding the next SINGLE atomic action on the live webpage.
+    const compactControls = (snapshot.compactTree || snapshot.formattedTree).slice(0, 2800);
+    const userPrompt = `GOAL: "${goal}"${structuredHint}${formHint}${reqHint}${lessonsBlock ? `\n${lessonsBlock}` : ""}
+URL: ${snapshot.url} | TITLE: ${snapshot.title}
+CONTROLS:
+${compactControls}
+PREVIOUS:
+${historyText}`;
 
-Available Actions:
-- {"action": "click", "target": "@eX", "reason": "..."}
-- {"action": "type", "target": "@eX", "text": "...", "reason": "..."}
-- {"action": "press", "target": "Enter"|"Escape"|"Tab", "reason": "..."}
-- {"action": "scroll", "target": "down"|"up", "reason": "..."}
-- {"action": "goto", "target": "https://...", "reason": "..."}
-- {"action": "finish", "reason": "Goal is completely achieved"}
-
-Rules:
-1. Output ONLY valid, single-line JSON. No markdown code blocks, no explanation outside JSON.
-2. Target must refer to an indexed element ref (e.g. "@e1", "@e2") from the DOM elements list.
-3. If the goal is complete or no further actions are possible, use "finish".`;
-
-    const userPrompt = `USER GOAL: "${goal}"${structuredHint}
-CURRENT PAGE:
-- URL: ${snapshot.url}
-- Title: ${snapshot.title}
-
-INTERACTIVE DOM ELEMENTS:
-${snapshot.formattedTree.slice(0, 3500)}
-
-PREVIOUS ACTIONS IN SESSION:
-${historyText}
-
-What is the next atomic action to progress towards the goal? Return JSON:`;
+    const validRefs = snapshot.elements.map((e) => e.ref);
+    const allowFinish = history.length > 0;
+    const schema = buildBrowserActionJsonSchema(validRefs, allowFinish);
 
     const messages: ChatMessage[] = [
-      { role: "system", content: systemPrompt },
+      { role: "system", content: STATIC_BROWSER_SYSTEM_PROMPT },
       { role: "user", content: userPrompt },
     ];
 
     const response = await chat({
-      model: Models.FAST,
+      model: Models.PRIMARY,
       messages,
-      options: { temperature: 0.1, num_predict: 200 },
+      format: schema,
+      priority: "active",
+      options: { temperature: 0, num_predict: 180 },
     });
 
-    const jsonMatch = /\{[\s\S]*?\}/.exec(response);
+    const jsonMatch = /\{[\s\S]*\}/.exec(response);
     if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]);
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        done?: boolean;
+        reason?: string;
+        actions?: BrowserBatchAction[];
+        action?: string;
+        target?: string;
+        text?: string;
+      };
+
+      // Handle batched schema output
+      if (Array.isArray(parsed.actions)) {
+        const hasFinishAction = parsed.actions.some((a) => (a.action as string) === "finish");
+        const executable = parsed.actions.filter((a) => (a.action as string) !== "finish");
+        return {
+          done: (Boolean(parsed.done) || hasFinishAction) && executable.length === 0,
+          reason: parsed.reason || "LLM planned batch.",
+          actions: executable,
+          decisionSource: "llm",
+        };
+      }
+
+      // Backward compatibility if a cloud fallback returned legacy single-action JSON
       if (parsed.action) {
-        return parsed;
+        if (parsed.action === "finish") {
+          return { done: true, reason: parsed.reason || "Goal completed.", actions: [], decisionSource: "llm" };
+        }
+        return {
+          done: false,
+          reason: parsed.reason || "LLM action.",
+          actions: [
+            {
+              action: parsed.action as BrowserBatchAction["action"],
+              target: parsed.target,
+              text: parsed.text,
+              pressEnter: parsedGoal.intent === "search" || parsedGoal.intent === "message",
+              reason: parsed.reason,
+            },
+          ],
+          decisionSource: "llm",
+        };
       }
     }
   } catch (err: unknown) {
@@ -645,7 +902,24 @@ What is the next atomic action to progress towards the goal? Return JSON:`;
     log.warn(`LLM decision failed, falling back to heuristic: ${errorMsg}`);
   }
 
-  return heuristicDecision(snapshot, goal, history);
+  const h = heuristicDecision(snapshot, goal, history);
+  if (h.action === "finish") {
+    return { done: true, reason: h.reason, actions: [], decisionSource: "heuristic" };
+  }
+  return {
+    done: false,
+    reason: h.reason,
+    actions: [
+      {
+        action: h.action as BrowserBatchAction["action"],
+        target: h.target,
+        text: h.text,
+        pressEnter: h.action === "type",
+        reason: h.reason,
+      },
+    ],
+    decisionSource: "heuristic",
+  };
 }
 
 /**
@@ -863,15 +1137,38 @@ export function desktopHeuristicDecision(
       const msgVisibleInThread = allElements.some(
         (el) =>
           el.role !== "edit" &&
+          el.role !== "textbox" &&
           `${el.name} ${el.text}`.toLowerCase().includes(msgSnippet)
       );
-      return {
-        action: "finish",
-        reason: `Sent message "${parsedGoal.message}" to ${parsedGoal.recipient}.`,
-        confidence: msgVisibleInThread ? 1.0 : 0.9,
-        decisionSource: "heuristic",
-        verified: true,
-      };
+      // If we pressed Enter but the Send button is STILL visible and the message hasn't appeared in the thread yet,
+      // click the Send button explicitly (some apps like LinkedIn/forms require clicking Send rather than Enter).
+      if (!msgVisibleInThread && !hasClickedSend && sendBtn) {
+        return {
+          action: "click",
+          element: sendBtn,
+          reason: `Clicking Send button because message "${parsedGoal.message}" was not yet confirmed after Enter.`,
+          confidence: 0.94,
+          decisionSource: "heuristic",
+        };
+      }
+      // Guard: if the empty-inbox placeholder ("Send a message to start a chat" / "Your messages") is still visible
+      // and the message is NOT visible in the thread, do NOT falsely claim success!
+      const stillOnEmptyInbox = allElements.some((el) =>
+        /send a message to start a chat|send private photos and messages|select a conversation/i.test(
+          `${el.name} ${el.text}`
+        )
+      );
+      if (stillOnEmptyInbox && !msgVisibleInThread) {
+        // Fall through to let the state machine open the real chat and send properly
+      } else {
+        return {
+          action: "finish",
+          reason: `Sent message "${parsedGoal.message}" to ${parsedGoal.recipient}.`,
+          confidence: msgVisibleInThread ? 1.0 : 0.88,
+          decisionSource: "heuristic",
+          verified: true,
+        };
+      }
     }
 
     if (hasTypedMessage) {
@@ -902,30 +1199,133 @@ export function desktopHeuristicDecision(
       };
     }
 
-    // Detect compose input box ("Write a message", "Type a message", "Message...", UIA Edit/Document in compose zone)
+    // Detect compose input box universally across Instagram, WhatsApp, LinkedIn, X, Discord, Slack, Messenger, Telegram
+    // STRICTLY excludes static empty-state copy ("Send a message to start a chat", "Your messages") and buttons!
+    const STATIC_EMPTY_STATE_RE =
+      /start a chat|your messages|send private photos|select a conversation|no messages|send message$|new message/i;
+    const isEditableRole = (role: string): boolean =>
+      role === "edit" || role === "textbox" || role === "document";
+
     const composeBox =
+      // 1. Genuine UIA editable compose box with explicit messaging placeholder/name (compact height, never full page)
       elements.find((el) => {
+        if (el.source !== "uia" || !isEditableRole(el.role)) return false;
+        if ((el.height || 0) > 300) return false;
         const label = `${el.name} ${el.text}`.trim().toLowerCase();
-        const isSearch = /search|filter|to:/.test(label);
-        if (isSearch || el.y < winTop + 200) return false;
-        return /write a message|type a message|message\.\.\.|^message$|reply/.test(label) && el.y >= winTop + winHeight * 0.45;
+        if (/search|filter|to:|find or start/.test(label) || STATIC_EMPTY_STATE_RE.test(label)) return false;
+        return (
+          /write a message|type a message|^message\.{0,3}$|start a new message|message @|message #|reply/.test(label) &&
+          el.x >= winLeft + winWidth * 0.22 &&
+          el.y >= winTop + winHeight * 0.45
+        );
       }) ||
+      // 2. Any compact UIA edit/textbox/document in the bottom-right compose zone (handles unnamed Lexical/DraftJS inputs)
       elements.find(
         (el) =>
           el.source === "uia" &&
-          (el.role === "edit" || el.role === "document") &&
-          !/search|filter|to:/.test(`${el.name} ${el.text}`.toLowerCase()) &&
-          el.x >= winLeft + winWidth * 0.30 &&
-          el.y >= winTop + winHeight * 0.45
-      );
+          isEditableRole(el.role) &&
+          (el.height || 0) > 12 &&
+          (el.height || 0) <= 280 &&
+          !/search|filter|to:|find or start/.test(`${el.name} ${el.text}`.toLowerCase()) &&
+          !STATIC_EMPTY_STATE_RE.test(`${el.name} ${el.text}`) &&
+          el.x >= winLeft + winWidth * 0.25 &&
+          el.y >= winTop + winHeight * 0.55
+      ) ||
+      // 3. OCR placeholder fallback ONLY for exact short input placeholders in bottom compose strip (NEVER static headings/buttons!)
+      elements.find((el) => {
+        if (el.role === "button" || el.role === "hyperlink") return false;
+        const label = (el.text || el.name || "").trim();
+        if (label.length > 36 || STATIC_EMPTY_STATE_RE.test(label)) return false;
+        return (
+          /^(?:message\.{0,3}|type a message\.{0,3}|write a message\.{0,3}|start a new message|message @\S+|message #\S+)$/i.test(
+            label
+          ) &&
+          el.x >= winLeft + winWidth * 0.25 &&
+          el.y >= winTop + winHeight * 0.68
+        );
+      });
 
-    // Detect recipient entry in conversation list / modal search results (avoid search input & sidebar header)
-    const recipientMatch = elements.find((el) => {
+    // Check if the target recipient's chat thread is ALREADY open in the right-hand chat header
+    const recipientInHeader = allElements.some((el) => {
+      const label = `${el.name} ${el.text}`.toLowerCase();
+      return (
+        label.includes(recipientLower) &&
+        el.x >= winLeft + winWidth * 0.28 &&
+        el.y >= winTop + 80 &&
+        el.y <= winTop + 260 &&
+        el.role !== "edit"
+      );
+    });
+
+    const hasClickedProfileMessage = history.some(
+      (h) => h.action === "click" && /profile.*message|open dm from profile/i.test(h.reason || "")
+    );
+
+    // Detect & RANK recipient entries in conversation list / modal search results
+    // Strictly prefers 1-on-1 individual DM rows AND rejects:
+    //   - Left navigation rail icons (x < winLeft + 92 on Instagram/X/Discord)
+    //   - Instagram Notes / Music-Note / Story bubbles (e.g. "Alvida Alvida (From ...)...Krishna Punwani")
+    //   - Profile picture icons / empty-state copy
+    const navRailMinX = isInstagram || parsedGoal.platform === "twitter" || parsedGoal.platform === "discord" ? winLeft + 92 : winLeft + 10;
+    const isLikelyNoteOrStoryBubble = (el: DesktopSurfaceElement, labelLower: string): boolean => {
+      if (/\b(?:your note|leave a note|note\.\.\.|your story|add to story|from\s+"|dar-e-|feat\.|ft\.)\b/i.test(labelLower)) {
+        return true;
+      }
+      // If recipient name is buried deep (>28 chars in) after a song/note/status caption, it is a Note bubble, NOT a chat row!
+      const firstIdx = labelLower.indexOf(recipientLower);
+      if (firstIdx > 28) {
+        return true;
+      }
+      // On Instagram /direct/inbox/, the horizontal Notes strip sits near the top (y < 330) with narrow square-ish avatar cards (width <= 155)
+      if (isInstagram && el.y < winTop + 335 && (el.width || 0) > 0 && (el.width || 0) <= 155 && (el.height || 0) >= 65) {
+        return true;
+      }
+      return false;
+    };
+
+    const recipientCandidates = elements.filter((el) => {
       const label = `${el.name} ${el.text}`.toLowerCase();
       if (!label.includes(recipientLower)) return false;
-      if (el.role === "edit" || /search|messaging|new message/.test(label)) return false;
+      if (el.x < navRailMinX) return false;
+      if (isLikelyNoteOrStoryBubble(el, label)) return false;
+      if (
+        el.role === "edit" ||
+        el.role === "textbox" ||
+        /search|messaging|new message|profile picture|your story|reels|explore/.test(label)
+      ) {
+        return false;
+      }
       return el.y >= winTop + 125 && el.x <= winLeft + winWidth * 0.68;
     });
+    const rankedRecipient = selectBestRecipientCandidate(
+      recipientCandidates,
+      (el) => `${el.name} ${el.text}`,
+      parsedGoal.recipient,
+      parsedGoal.rawGoal,
+      (el) => (el.x <= winLeft + winWidth * 0.45 ? 15 : 0) + (el.source === "uia" ? 10 : 0)
+    );
+    const recipientMatch = rankedRecipient.best;
+
+    // Safety guard: NEVER silently click/message a group chat when the user asked to DM an individual!
+    if (recipientMatch && !hasClickedRecipient && !recipientInHeader && rankedRecipient.onlyGroupFound) {
+      return {
+        action: "await_approval",
+        reason: `Only group chat(s) matched "${parsedGoal.recipient}" (${rankedRecipient.candidateLabels.join(", ")}), not a 1-on-1 DM. Stopping safely so I don't message the wrong group — please confirm or open the exact individual chat.`,
+        confidence: 1.0,
+        decisionSource: "heuristic",
+        verified: false,
+      };
+    }
+
+    if (recipientMatch && !hasClickedRecipient && !recipientInHeader && rankedRecipient.ambiguous) {
+      return {
+        action: "await_approval",
+        reason: `Multiple contacts matched "${parsedGoal.recipient}" (${rankedRecipient.candidateLabels.join(", ")}). Please tell me which exact username/chat you want me to message.`,
+        confidence: 1.0,
+        decisionSource: "heuristic",
+        verified: false,
+      };
+    }
 
     // In Instagram's "New message" modal, after selecting the recipient row, clicking the "Chat" button opens the thread
     const chatConfirmBtn = elements.find((el) => {
@@ -933,11 +1333,29 @@ export function desktopHeuristicDecision(
       return (label === "chat" || label === "next") && el.y >= winTop + 140 && el.x >= winLeft + winWidth * 0.25;
     });
 
+    // Universal Profile Page "Message" button recovery (Instagram, LinkedIn, X, Facebook, Reddit)
+    // Only fires on Profile pages (NOT on Inbox/Messaging pages where a "Send message" button belongs to the empty-inbox modal!)
+    const isInboxScreen = /inbox|chats|direct|messaging|messages/i.test(surface.title || "");
+    const profileMessageBtn = !isInboxScreen
+      ? elements.find((el) => {
+          const label = (el.name || el.text || "").trim().toLowerCase();
+          return (
+            (el.role === "button" || el.role === "hyperlink") &&
+            (label === "message" || label === "send message" || label === `message ${recipientLower}`) &&
+            el.x >= winLeft + 110 &&
+            el.y >= winTop + 130 &&
+            el.y <= winTop + winHeight * 0.65
+          );
+        })
+      : undefined;
+
     const searchBox =
       elements.find((el) => {
         const label = `${el.name} ${el.text}`.trim().toLowerCase();
         return (
-          (/search messages|search contacts|search or start|search\.\.\.|^to:\s*search/.test(label) ||
+          (/search messages|search contacts|search or start|search direct messages|find or start|search\.\.\.|^to:\s*search/.test(
+            label
+          ) ||
             (isInstagram && /^search$/i.test(label) && (el.role === "edit" || el.x >= winLeft + 180))) &&
           el.y >= winTop + 100 &&
           el.y <= winTop + winHeight * 0.55
@@ -947,37 +1365,18 @@ export function desktopHeuristicDecision(
         (el) =>
           el.source === "uia" &&
           (el.role === "edit" || el.role === "combobox") &&
-          /search|to:/i.test(`${el.name} ${el.text}`) &&
+          /search|to:|find or start/i.test(`${el.name} ${el.text}`) &&
           el.y >= winTop + 100 &&
           el.y <= winTop + winHeight * 0.55
       );
 
     const newMessageBtn = elements.find((el) => {
       const label = `${el.name} ${el.text}`.trim().toLowerCase();
-      return /new message|send message|compose/.test(label) && el.y >= winTop + 95;
+      return /new message|send message|compose/.test(label) && el.x >= winLeft + 92 && el.y >= winTop + 95;
     });
 
-    if (hasClickedRecipient && !composeBox && chatConfirmBtn && !hasClickedChatConfirm) {
-      return {
-        action: "click",
-        element: chatConfirmBtn,
-        reason: `Clicking "${chatConfirmBtn.name || chatConfirmBtn.text || "Chat"}" to open conversation with "${parsedGoal.recipient}".`,
-        confidence: 0.95,
-        decisionSource: "heuristic",
-      };
-    }
-
-    if (recipientMatch && !hasClickedRecipient) {
-      return {
-        action: "click",
-        element: recipientMatch,
-        reason: `Selecting "${parsedGoal.recipient}" conversation at (${recipientMatch.x}, ${recipientMatch.y}).`,
-        confidence: 0.95,
-        decisionSource: "heuristic",
-      };
-    }
-
-    if (composeBox && (hasClickedRecipient || hasClickedChatConfirm || !searchBox)) {
+    // Priority 1: If chat compose box is ALREADY visible AND thread is active (clicked recipient, profile Message, header matches, or no search box), type message right away!
+    if (composeBox && (hasClickedRecipient || hasClickedChatConfirm || hasClickedProfileMessage || recipientInHeader || !searchBox)) {
       const deferSendForApproval = Boolean(options?.requireApprovalForSubmit && !options?.approved);
       return {
         action: "click_and_type",
@@ -990,7 +1389,41 @@ export function desktopHeuristicDecision(
       };
     }
 
-    if (!hasSearchedRecipient && !hasClickedRecipient && searchBox) {
+    // Priority 2: Modal confirmation ("Chat" / "Next" button after selecting recipient)
+    if (hasClickedRecipient && !composeBox && chatConfirmBtn && !hasClickedChatConfirm) {
+      return {
+        action: "click",
+        element: chatConfirmBtn,
+        reason: `Clicking "${chatConfirmBtn.name || chatConfirmBtn.text || "Chat"}" to open conversation with "${parsedGoal.recipient}".`,
+        confidence: 0.95,
+        decisionSource: "heuristic",
+      };
+    }
+
+    // Priority 3: Click matching 1-on-1 recipient row in inbox / search results
+    if (recipientMatch && !hasClickedRecipient && !recipientInHeader) {
+      return {
+        action: "click",
+        element: recipientMatch,
+        reason: `Selecting "${parsedGoal.recipient}" conversation at (${recipientMatch.x}, ${recipientMatch.y}).`,
+        confidence: 0.95,
+        decisionSource: "heuristic",
+      };
+    }
+
+    // Priority 4: Profile-page recovery — click "Message" button on recipient's profile page to open DM thread
+    if (!composeBox && profileMessageBtn && !hasClickedProfileMessage) {
+      return {
+        action: "click",
+        element: profileMessageBtn,
+        reason: `Clicking profile "Message" button [${profileMessageBtn.id}] to open DM from profile for "${parsedGoal.recipient}".`,
+        confidence: 0.93,
+        decisionSource: "heuristic",
+      };
+    }
+
+    // Priority 5: Search for recipient in inbox/chat search box
+    if (!hasSearchedRecipient && !hasClickedRecipient && !recipientInHeader && searchBox) {
       return {
         action: "click_and_type",
         element: searchBox,
@@ -1002,6 +1435,7 @@ export function desktopHeuristicDecision(
       };
     }
 
+    // Priority 6: Click "New message" / "Compose" button if inbox has no search box visible yet
     if (!hasClickedNewMessage && !hasSearchedRecipient && !hasClickedRecipient && !composeBox && newMessageBtn) {
       return {
         action: "click",
@@ -1275,25 +1709,56 @@ async function decideDesktopNextAction(
         ? history.map((h) => `Step ${h.step}: ${h.action}(${h.target || ""}) -> ${h.result || "done"}`).join("\n")
         : "(No previous steps)";
 
+    const structuredDesktopHint =
+      parsedGoal.intent === "message" && parsedGoal.recipient && parsedGoal.message
+        ? `\nSTRUCTURED GOAL: Intent=MESSAGE | Platform=${parsedGoal.platform || "web"} | Recipient="${parsedGoal.recipient}" | Message="${parsedGoal.message}"\nCRITICAL MESSAGING RULES:\n1. ALWAYS pick the 1-on-1 INDIVIDUAL chat for "${parsedGoal.recipient}" — NEVER click a group chat (e.g. "${parsedGoal.recipient}, OtherPerson" or "and 2 others") unless the user explicitly asked for a group.\n2. If the individual chat is open, find the message input box at the bottom ("Message...", "Write a message", textbox/edit) and use click_and_type with text="${parsedGoal.message}".\n3. If you accidentally opened a group chat, do NOT send the message — click the individual "${parsedGoal.recipient}" row in the left list or return "await_approval".\n4. Do NOT return "finish" until the message has actually been typed/sent.\n`
+        : "";
+
+    const desktopLessonsBlock = formatLessonsForPrompt(
+      retrieveRelevantLessons(goal, parsedGoal.platform || "browser", 3)
+    );
+
+    const visibleSlice = elements.slice(0, 32);
+    const validTargetIds = visibleSlice.map((e) => e.id).filter((id): id is string => Boolean(id));
+    const desktopActionSchema: Record<string, unknown> = {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["click", "click_and_type", "press", "scroll", "await_approval", "finish"],
+        },
+        ...(validTargetIds.length > 0
+          ? { target: { type: "string", enum: validTargetIds } }
+          : { target: { type: "string" } }),
+        text: { type: "string" },
+        key: { type: "string", enum: ["{ENTER}", "{TAB}", "{ESC}", "{PGDN}", "{PGUP}"] },
+        submit: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      required: ["action", "reason"],
+    };
+
     const response = await chat({
-      model: Models.FAST,
+      model: Models.PRIMARY,
       messages: [
         {
           role: "system",
           content: `You control the user's live Chrome window on Windows via desktop mouse & keyboard.
-Pick ONE next atomic action as single-line JSON:
-- {"action":"click","target":"@dX","reason":"..."}
-- {"action":"click_and_type","target":"@dX","text":"...","submit":true|false,"reason":"..."}
-- {"action":"press","key":"{ENTER}"|"{TAB}"|"{ESC}","reason":"..."}
-- {"action":"scroll","reason":"..."}
-- {"action":"finish","reason":"..."}`,
+Follow Observe -> Reflect -> Plan -> Act:
+1. OBSERVE the window title and visible elements carefully.
+2. REFLECT on HISTORY first: if the last action caused no progress or opened the wrong screen/modal/group chat, do NOT repeat it — backtrack (press {ESC}, pick a different control, or scroll) or return "await_approval".
+3. PLAN the single highest-leverage next step toward the user's goal.
+4. ACT by outputting ONE JSON object matching the schema.
+Never return "finish" until the requested goal is visibly accomplished.${desktopLessonsBlock ? `\n\n${desktopLessonsBlock}` : ""}`,
         },
         {
           role: "user",
-          content: `GOAL: "${goal}"\nWINDOW TITLE: "${surface.title || ""}"\nELEMENTS:\n${compactElements}\nHISTORY:\n${historyText}\nReturn JSON:`,
+          content: `GOAL: "${goal}"${structuredDesktopHint}\nWINDOW TITLE: "${surface.title || ""}"\nELEMENTS:\n${compactElements}\nHISTORY:\n${historyText}\nReturn JSON:`,
         },
       ],
-      options: { temperature: 0.1, num_predict: 180 },
+      format: desktopActionSchema,
+      priority: "interactive",
+      options: { temperature: 0.1, num_predict: 220 },
     });
 
     const match = /\{[\s\S]*?\}/.exec(response);
@@ -1302,6 +1767,15 @@ Pick ONE next atomic action as single-line JSON:
       const matchedEl = parsed.target
         ? elements.find((e) => e.id?.toLowerCase() === String(parsed.target).trim().toLowerCase())
         : undefined;
+      if (parsed.action === "await_approval") {
+        return {
+          action: "await_approval",
+          reason: parsed.reason || "Awaiting user confirmation before proceeding.",
+          confidence: 0.9,
+          decisionSource: "llm",
+          verified: false,
+        };
+      }
       if (parsed.action === "finish" || parsed.action === "scroll" || parsed.action === "press") {
         return {
           action: parsed.action,
@@ -1432,7 +1906,9 @@ async function executeDesktopBrowserGoal(
 
   log.info(`[CUA_DESKTOP_FALLBACK] Opening ${startUrl} in user's existing desktop Chrome`, { siteHint });
   await openUrlInBrowser("chrome", startUrl);
-  await focusDesktopWindow("chrome", siteHint || undefined).catch(() => {});
+  await focusDesktopBrowserTab(siteHint || undefined, "chrome").catch(() =>
+    focusDesktopWindow("chrome", siteHint || undefined).catch(() => {})
+  );
 
   if (isTestRunner) {
     return {
@@ -1450,7 +1926,9 @@ async function executeDesktopBrowserGoal(
 
   onStep?.(`⏳ Waiting for Chrome tab to render ${startUrl}...`);
   await new Promise((r) => setTimeout(r, 1900));
-  await focusDesktopWindow("chrome", siteHint || undefined).catch(() => {});
+  await focusDesktopBrowserTab(siteHint || undefined, "chrome").catch(() =>
+    focusDesktopWindow("chrome", siteHint || undefined).catch(() => {})
+  );
 
   let totalUiaLatencyMs = 0;
   let totalOcrLatencyMs = 0;
@@ -1459,11 +1937,11 @@ async function executeDesktopBrowserGoal(
   let totalActionLatencyMs = 0;
   let retries = 0;
 
-  // Wait briefly until the matching Chrome window/tab is rendered and visible
+  // Wait briefly until the matching Chrome window/tab is rendered and visible (bypass 500ms cache for fresh UI state)
   let surface: DesktopBrowserSurface = { success: false, elements: [] };
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const pStart = Date.now();
-    surface = await inspectDesktopBrowserSurface("chrome", siteHint || undefined).catch(() => ({
+    surface = await inspectDesktopBrowserSurface("chrome", siteHint || undefined, true).catch(() => ({
       success: false,
       elements: [],
     }));
@@ -1515,7 +1993,7 @@ async function executeDesktopBrowserGoal(
     };
   }
 
-  const maxDesktopSteps = 8;
+  const maxDesktopSteps = 12;
   let completionNote = "";
   let authBlocked = false;
   let awaitingApproval = false;
@@ -1526,9 +2004,9 @@ async function executeDesktopBrowserGoal(
 
   for (let stepIdx = 0; stepIdx < maxDesktopSteps; stepIdx++) {
     if (stepIdx > 0) {
-      await new Promise((r) => setTimeout(r, 800));
+      await new Promise((r) => setTimeout(r, 950));
       const pStart = Date.now();
-      surface = await inspectDesktopBrowserSurface("chrome", siteHint || undefined).catch(() => ({
+      surface = await inspectDesktopBrowserSurface("chrome", siteHint || undefined, true).catch(() => ({
         success: false,
         elements: [],
       }));
@@ -1703,6 +2181,28 @@ async function executeDesktopBrowserGoal(
     finalStatusLine = `⚠️ Opened ${startUrl} in Chrome, but could not automatically locate the target input element on screen.`;
   }
 
+  if (!authBlocked && !awaitingApproval && history.length > 0) {
+    try {
+      const actionPath = history.map((h) => `${h.action}${h.target ? `(${h.target})` : ""}`).slice(0, 6).join(" -> ");
+      recordExecutionLesson({
+        domain: parsedGoal.platform || "browser",
+        taskPattern: goal,
+        strategy:
+          status === "SUCCESS"
+            ? `Desktop Chrome sequence (${startUrl}): ${actionPath}`
+            : `Desktop Chrome sequence attempted (${actionPath}); verify target UI before finishing`,
+        mistakeToAvoid:
+          status !== "SUCCESS"
+            ? completionNote || `Avoid getting stuck on ${startUrl} without verifying target control or individual chat.`
+            : undefined,
+        success: status === "SUCCESS",
+        toolName: "browser.autonomous_web_task",
+      });
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   return {
     success: !authBlocked && status !== "FAILED",
     status,
@@ -1770,11 +2270,22 @@ export async function runAutonomousWebTask(request: AutonomousWebTaskRequest): P
     log.info(`[FAST_PATH_HIT] Resolved direct URL for ${fastPath.platform}: ${fastPath.url}`);
     request.onStep?.(`⚡ [Fast-Path] Directly opening ${fastPath.platform} search results for "${fastPath.query}"...`);
 
-    await openUrlInBrowser("chrome", fastPath.url);
-    await focusDesktopWindow("chrome", fastPath.platform).catch(() => {});
+    let openedIn = "desktop Chrome";
+    try {
+      await openUrlInBrowser("chrome", fastPath.url);
+      await focusDesktopWindow("chrome", fastPath.platform).catch(() => {});
+    } catch {
+      const tabId = await browserSessionManager.openTab({ preferCDP: true, keepOpen: true });
+      await browserSessionManager.navigate(tabId, fastPath.url);
+      await browserSessionManager.executeOnPage(async (p) => {
+        await p.bringToFront().catch(() => {});
+      }, tabId);
+      openedIn = "Chromium browser";
+    }
 
     return {
       success: true,
+      status: "SUCCESS",
       goal: request.goal,
       startUrl: fastPath.url,
       stepsTaken: 1,
@@ -1784,78 +2295,293 @@ export async function runAutonomousWebTask(request: AutonomousWebTaskRequest): P
           action: "goto",
           target: fastPath.url,
           reason: `TinyComputer fast-path resolved direct search for ${fastPath.platform}`,
-          result: "Opened directly in desktop Chrome",
+          result: `Opened directly in ${openedIn}`,
         },
       ],
-      summary: `⚡ Found search results for "${fastPath.query}" on ${fastPath.platform} in desktop Chrome.`,
+      summary: `⚡ Opened ${fastPath.platform} search results for "${fastPath.query}" (${fastPath.url}) in ${openedIn}.`,
       method: "UNIVERSAL_WEB_OPERATOR",
     };
   }
 
-  // If CDP is not attached to the user's running Chrome, work directly inside their
-  // existing desktop Chrome window for authenticated sites or interactive goals
-  // instead of spawning a disconnected headless Playwright session.
+  // If CDP is not attached to the user's running Chrome, only bypass Playwright for
+  // known authenticated personal platforms (LinkedIn, Instagram, WhatsApp, etc.)
+  // so public websites, forms, and local portals run fast in parallel Playwright tabs.
   const cdpActive = await isCDPAvailable();
+  const isLocalTarget = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(startUrl);
   const skipHeadlessForExistingChrome =
-    !cdpActive && (isAuthenticatedPlatform(startUrl, parsedGoal) || parsedGoal.intent === "search" || Boolean(parsedGoal.platform));
+    !cdpActive && !isLocalTarget && isAuthenticatedPlatform(startUrl, parsedGoal);
   if (skipHeadlessForExistingChrome) {
     log.info(`[EXISTING_CHROME_DIRECT] CDP offline (${startUrl}); running directly inside user's existing Chrome window.`);
   }
 
   let tabId: string | null = null;
+  const activeFormFields: Record<string, string> = {
+    ...(parsedGoal.formFields || {}),
+    ...(request.formData || {}),
+  };
+  const isFormTask = parsedGoal.intent === "fill_form" || Object.keys(activeFormFields).length > 0;
+  const effectiveMaxSteps = request.maxSteps ?? (isFormTask ? 15 : 10);
+  const attemptedFormOps = new Set<string>();
+  const recordedSkillSteps: SemanticSkillStep[] = [];
+  let unfilledWarning: string | undefined;
+
   if (!skipHeadlessForExistingChrome) {
     try {
       tabId = await browserSessionManager.openTab({ preferCDP: true, keepOpen: true });
       await browserSessionManager.navigate(tabId, startUrl);
 
-      for (let stepNum = 1; stepNum <= maxSteps; stepNum++) {
+      for (let stepNum = 1; stepNum <= effectiveMaxSteps; stepNum++) {
         const stepOutcome = await browserSessionManager.executeOnPage(async (page: Page) => {
           const currentUrl = page.url();
 
-          // 1. Auth Gate / Anti-bot Check
+          // 1. Auth Gate / Blank Check
           if (isAuthGate(currentUrl) || currentUrl.startsWith("about:blank")) {
             log.warn(`[AUTH_GATE_DETECTED] Page requires authentication or is blank: ${currentUrl}`);
-            return { authRequired: true, currentUrl };
+            return { authRequired: true as const, currentUrl };
           }
 
-          // 2. Index live interactive DOM elements (TokenJuice pruning: top 8 elements scored for goal)
-          const snapshot = await indexInteractiveElements(page, request.goal, 8);
+          // 2. Index live interactive DOM + iframes + CDP AXTree (form-aware element budget)
+          const snapshot = await indexInteractiveElements(
+            page,
+            request.goal,
+            isFormTask ? 45 : 24,
+            { preferCdpAxTree: true }
+          );
+
+          // 2b. Suparagent-Style CAPTCHA / Challenge Guard (never loop on bot checks!)
+          if (snapshot.challenge.detected) {
+            log.warn(`[CHALLENGE_DETECTED] ${snapshot.challenge.reason}`);
+            return {
+              challengeDetected: true as const,
+              reason: snapshot.challenge.reason || "Human verification (CAPTCHA) detected. Please take control.",
+              currentUrl,
+            };
+          }
 
           // If page has no interactive elements, trigger desktop fallback immediately
           if (snapshot.elements.length === 0) {
             log.warn(`[NO_ELEMENTS_DETECTED] Page has 0 interactive elements, switching to desktop CUA fallback.`);
-            return { authRequired: true, currentUrl };
+            return { authRequired: true as const, currentUrl };
           }
 
-          // 3. Reason next action
-          const decision = await decideNextAction(snapshot, request.goal, history);
-
-          // 4. Act
-          let execResult: PrimitiveExecutionResult = { success: true, action: decision.action, details: "" };
-
-          if (decision.action === "finish") {
-            return { finished: true, reason: decision.reason, currentUrl };
-          } else if (decision.action === "click" && decision.target) {
-            execResult = await primitiveClick(page, decision.target);
-          } else if (decision.action === "type" && decision.target && decision.text) {
-            execResult = await primitiveType(page, decision.target, decision.text, true);
-          } else if (decision.action === "press" && decision.target) {
-            execResult = await primitivePress(page, decision.target);
-          } else if (decision.action === "scroll") {
-            execResult = await primitiveScroll(page, decision.target === "up" ? "up" : "down");
-          } else if (decision.action === "goto" && decision.target) {
-            execResult = await primitiveGoto(page, decision.target);
+          // 2c. 0-LLM Semantic Skill Replay on step 1 (OpenBot "Show Once -> Replay Forever")
+          if (stepNum === 1) {
+            const savedSkill = findSemanticSkill(currentUrl, request.goal);
+            if (savedSkill) {
+              const compiled = compileSkillReplayBatch(savedSkill, snapshot, activeFormFields);
+              if (compiled.canReplay && compiled.actions.length > 0) {
+                log.info(`[SKILL_REPLAY_HIT] Replaying ${compiled.actions.length} step(s) with 0 LLM calls`, {
+                  skillId: savedSkill.id,
+                  domain: savedSkill.domain,
+                });
+                const batchResult = await executeBrowserBatch(page, compiled.actions);
+                markSemanticSkillOutcome(savedSkill.id, batchResult.ok);
+                if (batchResult.ok) {
+                  return {
+                    finished: true as const,
+                    batchActions: compiled.actions,
+                    batchResult,
+                    decisionSource: "deterministic" as const,
+                    reason: `Replayed saved skill "${savedSkill.taskPattern}" (${compiled.actions.length} steps, 0 LLM calls).`,
+                    currentUrl: page.url(),
+                  };
+                }
+              }
+            }
           }
 
+          // 3. 0-LLM Deterministic Form Pre-Matcher (fills 80-90% of standard fields in 1 batch!)
+          if (isFormTask && Object.keys(activeFormFields).length > 0) {
+            const detPlan = buildDeterministicFormBatch(snapshot, activeFormFields, attemptedFormOps);
+
+            if (detPlan.actions.length > 0) {
+              for (const act of detPlan.actions) {
+                attemptedFormOps.add(`${act.target}:${act.action}`);
+              }
+              const batchResult = await executeBrowserBatch(page, detPlan.actions);
+              if (batchResult.ok) {
+                for (const act of detPlan.actions) {
+                  const el = snapshot.elements.find((e) => e.ref === act.target);
+                  if (!el) continue;
+                  const matchingKey = Object.entries(activeFormFields).find(
+                    ([, v]) => v === (act.text ?? act.value ?? act.files?.[0])
+                  )?.[0];
+                  if (act.action === "fill" || act.action === "type" || act.action === "select" || act.action === "check" || act.action === "upload" || act.action === "click") {
+                    recordedSkillSteps.push({
+                      action: act.action,
+                      role: el.role,
+                      label: el.name,
+                      ...(matchingKey ? { valueKey: matchingKey } : { literalValue: act.text ?? act.value }),
+                      ...(act.checked !== undefined ? { checked: act.checked } : {}),
+                    });
+                  }
+                }
+              }
+              return {
+                finished: false as const,
+                batchActions: detPlan.actions,
+                batchResult,
+                decisionSource: "deterministic" as const,
+                reason: `Filled ${batchResult.completed}/${detPlan.actions.length} form field(s) deterministically (0 LLM calls).`,
+                currentUrl: page.url(),
+              };
+            }
+
+            // All matched fields filled — check required fields & approval gate before Submit!
+            const unfilledReq = findUnfilledRequiredFields(snapshot);
+            if (detPlan.allMatchedFilled && unfilledReq.length === 0) {
+              if (request.requireApprovalForSubmit !== false && !request.approved) {
+                return {
+                  awaitingApproval: true as const,
+                  reason: `Completed filling ${detPlan.matchedKeys.length} form field(s). Awaiting your explicit approval before clicking Submit.`,
+                  currentUrl,
+                };
+              }
+              if (detPlan.submitButton) {
+                const isWizardNext = /^(?:next|continue|save & continue)$/i.test(detPlan.submitButton.name.trim());
+                const hasMoreUnmatched = detPlan.unmatchedKeys.length > 0;
+                const submitAction: BrowserBatchAction = {
+                  action: "click",
+                  target: detPlan.submitButton.ref,
+                  reason: `${isWizardNext ? "Advancing wizard" : "Submitting completed form"} via "${detPlan.submitButton.name}"`,
+                };
+                const batchResult = await executeBrowserBatch(page, [submitAction]);
+                if (isWizardNext) {
+                  // Multi-page wizard advanced — reset attempted refs and continue on the next page!
+                  attemptedFormOps.clear();
+                  await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+                  return {
+                    finished: false as const,
+                    batchActions: [submitAction],
+                    batchResult,
+                    decisionSource: "deterministic" as const,
+                    reason: `Advanced to next form step via "${detPlan.submitButton.name}" (${detPlan.unmatchedKeys.length} fields remaining).`,
+                    currentUrl: page.url(),
+                  };
+                }
+                return {
+                  finished: batchResult.ok,
+                  batchActions: [submitAction],
+                  batchResult,
+                  decisionSource: "deterministic" as const,
+                  reason: batchResult.ok
+                    ? `Submitted form via "${detPlan.submitButton.name}".`
+                    : `Failed to click submit: ${batchResult.error}`,
+                  currentUrl: page.url(),
+                };
+              }
+              return {
+                finished: true as const,
+                reason: `Filled all ${detPlan.matchedKeys.length} matched form fields.`,
+                currentUrl,
+              };
+            }
+          }
+
+          // 4. Reason next batch action via Enum-Locked Local LLM
+          const decision = await decideNextAction(
+            snapshot,
+            request.goal,
+            history,
+            Object.keys(activeFormFields).length > 0 ? activeFormFields : undefined,
+            unfilledWarning
+          );
+          unfilledWarning = undefined;
+
+          // Hard Verification Gate: refuse premature "finish" if required form fields are still empty!
+          if (decision.done) {
+            if (isFormTask) {
+              const unfilled = findUnfilledRequiredFields(snapshot);
+              if (unfilled.length > 0) {
+                const names = unfilled.map((u) => `${u.ref}("${u.name}")`).join(", ");
+                unfilledWarning = `Required fields are STILL EMPTY: ${names}. Fill them before finishing.`;
+                log.warn(`[VERIFY_GATE_BLOCKED_FINISH] ${unfilledWarning}`);
+                return {
+                  finished: false as const,
+                  batchActions: [] as BrowserBatchAction[],
+                  batchResult: { ok: false, completed: 0, total: 0, navigated: false, results: [], error: unfilledWarning },
+                  decisionSource: decision.decisionSource,
+                  reason: unfilledWarning,
+                  currentUrl,
+                };
+              }
+            }
+            return { finished: true as const, reason: decision.reason, currentUrl };
+          }
+
+          // Pause for approval before clicking a Submit/Apply button on form tasks
+          if (isFormTask && request.requireApprovalForSubmit !== false && !request.approved) {
+            const hasSubmitClick = decision.actions.some((a) => {
+              if (a.action !== "click" || !a.target) return false;
+              const targetEl = snapshot.elements.find((e) => e.ref === a.target || e.ref === `@${a.target}`);
+              return Boolean(targetEl && /^(?:submit|apply|apply now|register|place order|confirm|send)$/i.test(targetEl.name.trim()));
+            });
+            if (hasSubmitClick) {
+              const preSubmitActions = decision.actions.filter((a) => a.action !== "click");
+              if (preSubmitActions.length > 0) {
+                await executeBrowserBatch(page, preSubmitActions);
+              }
+              return {
+                awaitingApproval: true as const,
+                reason: `Form ready to submit. Awaiting explicit user approval before clicking submit.`,
+                currentUrl: page.url(),
+              };
+            }
+          }
+
+          // 5. Execute planned batch (NEVER hardcodes pressEnter=true on form fields!)
+          const normalizedBatch: BrowserBatchAction[] = decision.actions.map((a) => {
+            if (a.action === "type" && a.pressEnter === undefined) {
+              return {
+                ...a,
+                pressEnter: !isFormTask && (parsedGoal.intent === "search" || parsedGoal.intent === "message"),
+              };
+            }
+            return a;
+          });
+
+          const batchResult = await executeBrowserBatch(page, normalizedBatch);
           return {
-            finished: false,
-            decision,
-            execResult,
+            finished: false as const,
+            batchActions: normalizedBatch,
+            batchResult,
+            decisionSource: decision.decisionSource,
+            reason: decision.reason,
             currentUrl: page.url(),
           };
         }, tabId);
 
-        if (stepOutcome.authRequired) {
+        if ("challengeDetected" in stepOutcome && stepOutcome.challengeDetected) {
+          request.onStep?.(`🛡️ Human verification required: ${stepOutcome.reason}`);
+          return {
+            success: false,
+            status: "NEEDS_USER_INPUT",
+            goal: request.goal,
+            startUrl,
+            stepsTaken: stepNum,
+            history,
+            summary: stepOutcome.reason,
+            method: "UNIVERSAL_WEB_OPERATOR",
+          };
+        }
+
+        if ("awaitingApproval" in stepOutcome && stepOutcome.awaitingApproval) {
+          request.onStep?.(`⏸️ ${stepOutcome.reason}`);
+          return {
+            success: true,
+            status: "AWAITING_APPROVAL",
+            requiresApproval: true,
+            verified: true,
+            goal: request.goal,
+            startUrl,
+            stepsTaken: stepNum,
+            history,
+            summary: stepOutcome.reason,
+            method: "UNIVERSAL_WEB_OPERATOR",
+          };
+        }
+
+        if ("authRequired" in stepOutcome && stepOutcome.authRequired) {
           log.warn(`[AUTH_GATE_FALLBACK] Closing unauthenticated tab and initiating desktop CUA fallback.`);
           await browserSessionManager.closeTab(tabId, true).catch(() => {});
           tabId = null;
@@ -1869,9 +2595,31 @@ export async function runAutonomousWebTask(request: AutonomousWebTaskRequest): P
             reason: stepOutcome.reason || "Goal completed.",
             result: "Done",
           });
+          try {
+            const actionPath = history.map((h) => `${h.action}${h.target ? `(${h.target})` : ""}`).slice(0, 8).join(" -> ");
+            recordExecutionLesson({
+              domain: parsedGoal.platform || "browser",
+              taskPattern: request.goal,
+              strategy: `Playwright Batch DOM sequence (${startUrl}): ${actionPath}`,
+              success: true,
+              toolName: "browser.autonomous_web_task",
+            });
+            if (recordedSkillSteps.length > 0) {
+              recordSemanticSkill({
+                domain: parsedGoal.platform || startUrl,
+                goal: request.goal,
+                startUrl,
+                steps: recordedSkillSteps,
+              });
+            }
+          } catch {
+            /* non-fatal */
+          }
           request.onStep?.(`✅ Goal completed: ${stepOutcome.reason}`);
           return {
             success: true,
+            status: "SUCCESS",
+            verified: true,
             goal: request.goal,
             startUrl,
             stepsTaken: stepNum,
@@ -1881,25 +2629,28 @@ export async function runAutonomousWebTask(request: AutonomousWebTaskRequest): P
           };
         }
 
-        if (!stepOutcome.decision) {
-          break;
+        const batchActions = stepOutcome.batchActions ?? [];
+        const batchResults = stepOutcome.batchResult?.results ?? [];
+        for (let i = 0; i < batchActions.length; i++) {
+          const act = batchActions[i]!;
+          const res = batchResults[i];
+          history.push({
+            step: stepNum,
+            action: act.action,
+            target: act.target,
+            text: act.text ?? act.value,
+            reason: act.reason || stepOutcome.reason || "",
+            result: res?.details || (res?.error ? `Error: ${res.error}` : "done"),
+            decisionSource: stepOutcome.decisionSource,
+          });
         }
 
-        const decision = stepOutcome.decision;
-        const stepRecord: WebActionStep = {
-          step: stepNum,
-          action: decision.action,
-          target: decision.target,
-          text: decision.text,
-          reason: decision.reason,
-          result: stepOutcome.execResult?.details,
-        };
-        history.push(stepRecord);
+        request.onStep?.(
+          `Step ${stepNum}: executed ${batchActions.length} action(s) [${stepOutcome.decisionSource}] — ${stepOutcome.reason}`
+        );
 
-        request.onStep?.(`Step ${stepNum}: ${stepRecord.action} ${stepRecord.target || ""} — ${stepRecord.reason}`);
-
-        // Small throttle between actions to let web animations settle
-        await new Promise((r) => setTimeout(r, 600));
+        // Compact throttle between batch turns
+        await new Promise((r) => setTimeout(r, 250));
       }
 
       if (history.length > 0) {

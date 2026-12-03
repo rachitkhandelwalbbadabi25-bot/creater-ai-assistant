@@ -4,7 +4,8 @@ import { nowMs, logPerf } from "@utils/perf.js";
 import { createLogger } from "@utils/logger.js";
 import type { AgentSharedContext } from "../orchestration/agentSharedContext.js";
 import type { AgentResult } from "../orchestration/agentBus.js";
-import { chatStream } from "../llm/ollama.js";
+import { chatStream } from "../llm/client.js";
+import { Models } from "@config/models.js";
 import { env } from "@config/index.js";
 
 const log = createLogger("[COMPOSER]");
@@ -48,6 +49,14 @@ export async function responseComposer(
     const reasoning = (context as any).reasoningAgentOutput;
     const execution = (context as any).executionAgentOutput;
     const verifier = (context as any).verifierAgentOutput;
+
+    if (execution?.directResponse && typeof execution.directResponse === "string") {
+      log.info("[RESPONSE_COMPOSER] returning verified direct execution response");
+      return {
+        result: execution.directResponse,
+        metadata: { timingMs: nowMs() - composerStart },
+      };
+    }
 
     if (execution?.universalPlan) {
       const { formatPlanExecutionSummary } = await import("../orchestration/universalPlan.js");
@@ -97,24 +106,29 @@ export async function responseComposer(
     let finalAnswer = "";
     try {
       // Use chatStream for immediate token delivery — stream:true is set internally by chatStream
+      let loggedFirstToken = false;
       finalAnswer = await chatStream(
         {
-          model: env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b",
+          model: env.DEFAULT_MODEL || Models.PRIMARY,
           messages: [{ role: "user", content: compactPrompt }],
           // Force generation limits — cast as any because num_ctx is not in GenerationOptions
           options: {
-            num_predict: 300,
+            num_predict: 420,
             temperature: 0.3,
             top_p: 0.9,
             repeat_penalty: 1.1,
-            num_ctx: 1024,
+            num_ctx: 2048,
           } as any,
         } as any,
-        // Token callback to capture first token timing
+        // Forward tokens live to streaming UI & log first token timing once
         (token) => {
-          if (token && token.trim().length > 0) {
-            const firstTokenMs = nowMs() - ollamaStart;
-            log.info("[COMPOSER_FIRST_TOKEN_MS]", { firstTokenMs });
+          if (token) {
+            context.onProgress?.(token);
+            if (!loggedFirstToken && token.trim().length > 0) {
+              loggedFirstToken = true;
+              const firstTokenMs = nowMs() - ollamaStart;
+              log.info("[COMPOSER_FIRST_TOKEN_MS]", { firstTokenMs });
+            }
           }
         }
       );

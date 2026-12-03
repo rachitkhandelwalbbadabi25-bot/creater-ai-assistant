@@ -13,6 +13,7 @@ export interface ExecutionOutput {
   stepsExecuted: string[];
   outputs: any[];
   universalPlan?: UniversalExecutionPlan;
+  directResponse?: string;
 }
 
 const log = createLogger("[EXECUTION]");
@@ -29,12 +30,12 @@ export async function executionAgent(
 
   // Wire Universal Execution Engine whenever a structured multi-action UniversalExecutionPlan is present
   if (universalPlan && Array.isArray(universalPlan.actions) && universalPlan.actions.length > 0) {
-    const isGenericFallbackOnly =
-      universalPlan.actions.length === 1 && universalPlan.actions[0]?.type === "task.execute_step";
+    const isGenericFallbackOnly = universalPlan.actions.every((a) => a.type === "task.execute_step");
     if (!isGenericFallbackOnly) {
       const execRes = await executeUniversalPlan(universalPlan, {
-        channel: "tui",
-        sessionId: context.requestId,
+        channel: context.channel || "tui",
+        sessionId: context.sessionId || context.requestId,
+        onProgress: context.onProgress,
       });
       const mappedOutputs = execRes.plan.actions.map((a) => ({
         step: a.expectedOutcome,
@@ -62,6 +63,38 @@ export async function executionAgent(
       logPerf(log, "Universal plan execution completed", started, {
         actionsCount: execRes.plan.actions.length,
         overallStatus: execRes.plan.overallStatus,
+      });
+      return { result: output, metadata: { timingMs: nowMs() - started } };
+    }
+
+    // Belt-and-suspenders anti-hallucination guard: if a multi-step action goal fell back to generic
+    // task.execute_step placeholders, delegate to real native ToolsAgent instead of faking completion
+    const rawGoal = String(planner?.goal || universalPlan.rawInput || "");
+    const looksLikeConcreteAction =
+      /\b(?:file|files|folder|directory|html|notepad|cpu|ram|battery|website|url|browser|youtube|reminder|read|write|save|create|list|open)\b/i.test(
+        rawGoal
+      );
+    if (looksLikeConcreteAction) {
+      const { runToolsAgent } = await import("./toolsAgent.js");
+      const toolsRes = await runToolsAgent({
+        input: rawGoal,
+        channel: context.channel || "tui",
+        sessionId: context.sessionId || context.requestId,
+        onToken: context.onProgress,
+      });
+      const output: ExecutionOutput = {
+        success: toolsRes.success || toolsRes.awaitingApproval,
+        stepsExecuted: toolsRes.toolsUsed.map((t) => t.name),
+        outputs: toolsRes.toolsUsed.map((t) => ({
+          step: t.name,
+          status: t.success ? "success" : "error",
+          verified: t.success,
+          detail: JSON.stringify(t.args),
+        })),
+        directResponse: toolsRes.response,
+      };
+      logPerf(log, "ToolsAgent execution completed inside executionAgent", started, {
+        toolsUsed: toolsRes.toolsUsed.length,
       });
       return { result: output, metadata: { timingMs: nowMs() - started } };
     }

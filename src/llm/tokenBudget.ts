@@ -5,11 +5,11 @@
 export function getNumPredict(intent: string): number {
   const i = intent.toLowerCase();
 
-  // Greetings and one-liners
-  if (i === "chitchat" || i === "conversation" || i === "greeting") return 128;
+  // Greetings and one-liners (enough headroom to never chop Hinglish/English mid-sentence)
+  if (i === "chitchat" || i === "conversation" || i === "greeting") return 220;
 
-  // Emotional support — needs warmth but not walls of text
-  if (i === "emotion_support" || i === "emotion") return 192;
+  // Emotional support — needs warmth and complete sentences without cutting off
+  if (i === "emotion_support" || i === "emotion") return 260;
 
   // Factual single-answer questions
   if (i === "knowledge_qa" || i === "simple_qa") return 256;

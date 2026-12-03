@@ -8,10 +8,19 @@ import {
   validateExecutionPlan,
   type UniversalExecutionPlan,
 } from "../orchestration/universalPlan.js";
+import { getTaskContext } from "../conversation/taskContextStore.js";
+import {
+  tryDeterministicDagPlan,
+  planMultiTaskDag,
+  type DagPlanResult,
+} from "../workflow/dagPlanner.js";
+
+export { planMultiTaskDag, type DagPlanResult };
 
 /**
  * Planner Agent – parses a user goal, estimates complexity, selects required agents, and
- * produces an ordered list of execution steps plus a structured UniversalExecutionPlan.
+ * produces an ordered list of execution steps plus a structured UniversalExecutionPlan
+ * and optional parallel multi-task DAG plan.
  */
 export interface PlannerInput {
   userGoal: string;
@@ -23,6 +32,7 @@ export interface PlannerOutput {
   requiredAgents: string[];
   steps: string[];
   universalPlan?: UniversalExecutionPlan;
+  dagPlan?: DagPlanResult;
 }
 
 const log = createLogger("[PLANNER]");
@@ -101,23 +111,32 @@ export async function plannerAgent(context: AgentSharedContext & { userGoal: str
   const complexity = estimateComplexity(userGoal);
   log.info('[PLANNER_AGENT_AFTER_COMPLEXITY]', { complexity });
   const requiredAgents = selectAgents(complexity);
-  const universalPlan = decomposeTask(userGoal);
+  const activeTarget = getTaskContext(context.channel || "tui", context.sessionId)?.activeTarget;
+  const universalPlan = decomposeTask(userGoal, { activeTarget });
   const validation = validateExecutionPlan(universalPlan);
   if (!validation.valid) {
     log.warn("[PLANNER_VALIDATION_WARNINGS]", { errors: validation.errors });
   }
   const legacySteps = generateSteps(userGoal, requiredAgents);
+  const dagPlan = tryDeterministicDagPlan(userGoal) ?? undefined;
   const steps =
-    universalPlan.actions.length > 1 && legacySteps[0]?.startsWith("process goal:")
-      ? universalPlan.actions.map((a) => a.expectedOutcome)
-      : legacySteps;
-  log.info('[PLANNER_AGENT_AFTER_STEPS]', { stepsCount: steps.length, universalActions: universalPlan.actions.length });
+    dagPlan && dagPlan.workflowParams.steps.length > 1
+      ? dagPlan.workflowParams.steps.map((s) => s.name)
+      : universalPlan.actions.length > 1 && legacySteps[0]?.startsWith("process goal:")
+        ? universalPlan.actions.map((a) => a.expectedOutcome)
+        : legacySteps;
+  log.info('[PLANNER_AGENT_AFTER_STEPS]', {
+    stepsCount: steps.length,
+    universalActions: universalPlan.actions.length,
+    dagParallelRoots: dagPlan?.parallelRoots ?? 0,
+  });
   const output: PlannerOutput = {
     goal: userGoal,
     complexity,
     requiredAgents,
     steps,
     universalPlan,
+    dagPlan,
   };
   logPerf(log, "Planner completed", started, { complexity, agents: requiredAgents.length });
   log.info('[PLANNER_AGENT_RETURN]');

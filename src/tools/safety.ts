@@ -111,24 +111,31 @@ export function validateCommand(command: string): SafetyCheck {
  * Validate a file operation.
  */
 export function validateFileOp(operation: "read" | "write" | "delete", path: string): SafetyCheck {
+  const normalized = path.replace(/\//g, "\\");
   const protectedPaths = [
     /^[A-Z]:\\Windows/i,
     /^\/etc\//,
     /^\/usr\//,
     /^\/sys\//,
     /System32/i,
-    /\.ssh/,
-    /\.env$/,
-    /\.git\/config$/,
+    /[\\/]\.ssh([\\/]|$)/i,
+    /[\\/]\.env(\..+)?$/i,
+    /[\\/]\.git[\\/](config|hooks)/i,
+    /[\\/]id_(rsa|ed25519)(\.pub)?$/i,
+    /[\\/]\.npmrc$/i,
+    /Start Menu[\\/]Programs[\\/]Startup/i,
   ];
 
   for (const pattern of protectedPaths) {
-    if (pattern.test(path)) {
+    if (pattern.test(path) || pattern.test(normalized)) {
       if (operation === "delete") {
         return { allowed: false, riskLevel: "critical", reason: `Cannot delete protected path: ${path}`, requiresConfirmation: false };
       }
       if (operation === "write") {
-        return { allowed: true, riskLevel: "high", reason: `Writing to sensitive path: ${path}`, requiresConfirmation: true };
+        return { allowed: false, riskLevel: "critical", reason: `Cannot write to protected path: ${path}`, requiresConfirmation: false };
+      }
+      if (operation === "read") {
+        return { allowed: false, riskLevel: "high", reason: `Cannot read protected path: ${path}`, requiresConfirmation: false };
       }
     }
   }

@@ -3,6 +3,7 @@
 import { useState, useEffect, useSyncExternalStore } from "react";
 import Sidebar from "@/components/Sidebar";
 import ChatInterface, { type ChatMessage } from "@/components/ChatInterface";
+import SkillsHub from "@/components/SkillsHub";
 import MemoryExplorer from "@/components/MemoryExplorer";
 import Analytics from "@/components/Analytics";
 import Settings from "@/components/Settings";
@@ -14,11 +15,12 @@ const DEFAULT_MESSAGE: ChatMessage = {
   timestamp: new Date().toISOString(),
 };
 
-const emptySubscribe = () => () => { };
+const emptySubscribe = () => () => {};
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState("Chat");
   const [messages, setMessages] = useState<ChatMessage[]>([DEFAULT_MESSAGE]);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(null);
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
 
   // Synchronize from localStorage asynchronously after client mount to guarantee matching SSR HTML
@@ -62,8 +64,24 @@ export default function Home() {
       <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       {/* Content Area */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden">
-        {activeTab === "Chat" && <ChatInterface appName="Creater" messages={messages} setMessages={setMessages} />}
+      <div className="flex-1 flex flex-col h-screen overflow-hidden min-w-0">
+        {activeTab === "Chat" && (
+          <ChatInterface
+            appName="Creater"
+            messages={messages}
+            setMessages={setMessages}
+            pendingPrompt={pendingChatPrompt}
+            onConsumePendingPrompt={() => setPendingChatPrompt(null)}
+          />
+        )}
+        {activeTab === "Skills" && (
+          <SkillsHub
+            onUseSkillInChat={(prompt) => {
+              setPendingChatPrompt(prompt);
+              setActiveTab("Chat");
+            }}
+          />
+        )}
         {activeTab === "Memory" && <MemoryExplorer />}
         {activeTab === "Analytics" && <Analytics />}
         {activeTab === "Settings" && <Settings />}
@@ -71,5 +89,3 @@ export default function Home() {
     </main>
   );
 }
-
-

@@ -66,7 +66,7 @@ const INTENT_TO_AGENT: Record<string, string> = {
 // ─── Quick Keyword Route ─────────────────────────────────────────────────────────
 function quickKeywordRoute(message: string): IntentResult | null {
   const msg = message.toLowerCase();
-  if (msg.match(/\b(hi|hello|hey|how are you|good morning|good evening)\b/))
+  if (msg.match(/\b(hi|hello|hey|how are you|good morning|good evening|what are you doing|kya kar rahe|what'?s up|wassup)\b/))
     return { intent: IntentEnum.CONVERSATION, confidence: 0.95, entities: {} };
   // Emotional support / empathy
   if (msg.match(/\b(sad|happy|angry|upset|stress|stressed|anxious|anxiety|depressed|depression|tired|lonely|alone|hopeless|overwhelmed|burnout|excited|grateful|mood|feel|feeling|nobody understands|emotional patterns?|emotion profile|emotion history)\b/))

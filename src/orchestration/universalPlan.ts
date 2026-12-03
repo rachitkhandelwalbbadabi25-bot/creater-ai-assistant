@@ -37,6 +37,7 @@ export type UniversalIntentCategory =
   | "web_search"
   | "navigation"
   | "application_control"
+  | "system_control"
   | "file_operation"
   | "content_creation"
   | "editing"
@@ -188,7 +189,15 @@ export function splitIntoActionClauses(input: string): string[] {
 
     if (!quoteChar) {
       const rest = input.slice(i);
-      const sepMatch = rest.match(/^(?:\s*;\s*|\s*,\s*(?:and\s+|then\s+)?|\s+(?:and\s+then|then|and|aur)\s+)/i);
+      const hardSepMatch = rest.match(/^(?:\s*;\s*|\s*,\s*(?:and\s+|then\s+)?|\s+(?:and\s+then|then)\s+)/i);
+      const softAndMatch = !hardSepMatch ? rest.match(/^\s+(?:and|aur)\s+/i) : null;
+      const afterSoftAnd = softAndMatch ? rest.slice(softAndMatch[0].length) : "";
+      const softAndStartsNewAction =
+        Boolean(softAndMatch) &&
+        /^(?:(?:also|please|then|now|abhi|ab|kindly)\s+)*(?:open|launch|go\s+to|visit|search|research|find|look\s*up|create|make|write|save|read|view|cat|inspect|list|check|show|display|tell|explain|describe|summarize|summarise|compare|verify|delete|remove|send|message|dm|post|comment|play|watch|subscribe|like|add|buy|checkout|remind|set|cancel|run|execute|print|put|type|copy|move|rename|update|edit)\b/i.test(
+          afterSoftAnd
+        );
+      const sepMatch = hardSepMatch || (softAndStartsNewAction ? softAndMatch : null);
       if (sepMatch) {
         const trimmed = current.trim();
         if (trimmed) clauses.push(trimmed);
@@ -287,9 +296,16 @@ function makeAction(partial: Omit<PlannedAction, "status" | "approvalState" | "r
   retryPolicy?: RetryPolicy;
   approvalState?: ApprovalState;
 }): PlannedAction {
+  const defaultTimeout =
+    partial.method === "llm" ||
+    partial.type === "content.summarize" ||
+    partial.type === "web.compare_prices" ||
+    partial.type === "task.execute_step"
+      ? 90000
+      : 45000;
   return {
     ...partial,
-    timeoutMs: partial.timeoutMs ?? 30000,
+    timeoutMs: partial.timeoutMs ?? defaultTimeout,
     approvalState: partial.approvalState ?? (partial.requiresApproval ? "pending" : "not_required"),
     retryPolicy: partial.retryPolicy ?? {
       maxAttempts: partial.idempotent ? 2 : 1,
@@ -311,7 +327,14 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
   const { language, script } = detectLanguageAndScript(normalizedInput);
   const actions: PlannedAction[] = [];
   const intents = new Set<UniversalIntentCategory>();
-  const sharedContext: SharedTargetContext = context.activeTarget ? { ...context.activeTarget } : {};
+  const prevMeta = context.activeTarget?.metadata ? { ...context.activeTarget.metadata } : undefined;
+  if (prevMeta) {
+    delete prevMeta.lastSummary;
+    delete prevMeta.extractedText;
+  }
+  const sharedContext: SharedTargetContext = context.activeTarget
+    ? { ...context.activeTarget, ...(prevMeta ? { metadata: prevMeta } : {}) }
+    : {};
 
   // Check explicit cancellation or approval responses first
   if (/^(?:cancel|stop|abort|never\s*mind|nvm|mat\s+karo|band\s+karo)\b/i.test(normalizedInput)) {
@@ -334,6 +357,80 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
     return finalizePlan(trimmed, normalizedInput, language, script, intents, actions, sharedContext);
   }
 
+  // Multi-site open command (e.g. "Open Instagram and YouTube", "Open YouTube and Instagram in separate tabs")
+  const cleanedForSites = normalizedInput.replace(/[.!?]+$/g, "").trim();
+  const multiSiteMatch = cleanedForSites.match(
+    /^(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:open|launch|go\s+to)\s+(.+?)(?:\s+in\s+separate\s+tabs?(?:\s+at\s+the\s+same\s+time)?|\s+at\s+the\s+same\s+time)?$/i
+  );
+  if (multiSiteMatch && multiSiteMatch[1] && /\s+(?:and|aur|,)\s+/i.test(multiSiteMatch[1])) {
+    const siteMap: Record<string, string> = {
+      youtube: "https://www.youtube.com",
+      instagram: "https://www.instagram.com",
+      linkedin: "https://www.linkedin.com",
+      github: "https://www.github.com",
+      google: "https://www.google.com",
+      reddit: "https://www.reddit.com",
+      twitter: "https://x.com",
+      x: "https://x.com",
+      amazon: "https://www.amazon.in",
+      flipkart: "https://www.flipkart.com",
+      whatsapp: "https://web.whatsapp.com",
+    };
+    const siteTokens = multiSiteMatch[1].split(/\s*(?:,|and|aur)\s*/i).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (siteTokens.length >= 2 && siteTokens.every((s) => Boolean(siteMap[s]))) {
+      intents.add("navigation");
+      intents.add("multi_step_workflow");
+      for (const site of siteTokens) {
+        const url = siteMap[site]!;
+        actions.push(
+          makeAction({
+            id: `action_${actions.length + 1}`,
+            type: "browser.navigate",
+            category: "navigation",
+            platform: site,
+            target: url,
+            params: { url, newTab: true },
+            dependsOn: [],
+            method: "dom",
+            fallbackMethods: ["native", "cua"],
+            expectedOutcome: `Opened ${url} in browser tab.`,
+            requiresApproval: false,
+            idempotent: true,
+            verificationRequirement: "url_match",
+          })
+        );
+      }
+      return finalizePlan(trimmed, normalizedInput, language, script, intents, actions, sharedContext);
+    }
+  }
+
+  // Fast path: standalone system metrics query (avoid splitting "CPU and RAM" on "and")
+  if (
+    /^(?:(?:bro|bhai|yaar|hey|ok|okay|please)\s+)*(?:check|show|get|display|tell\s+me)\s+(?:my\s+)?(?:(?:laptop|pc|computer|device)(?:'s)?\s+)?(?:system\s+info|system\s+status|system\s+metrics|cpu|ram|memory|battery)[\s\w,]*$/i.test(
+      normalizedInput
+    ) &&
+    !/\b(create|write|save|open|search|research|play)\b/i.test(normalizedInput)
+  ) {
+    intents.add("system_control");
+    actions.push(
+      makeAction({
+        id: "action_1",
+        type: "system.info",
+        category: "system_control",
+        target: "system",
+        params: { instruction: normalizedInput },
+        dependsOn: [],
+        method: "native",
+        fallbackMethods: [],
+        expectedOutcome: "System hardware and resource metrics retrieved.",
+        requiresApproval: false,
+        idempotent: true,
+        verificationRequirement: "tool_result_verified",
+      })
+    );
+    return finalizePlan(trimmed, normalizedInput, language, script, intents, actions, sharedContext);
+  }
+
   // Check negated comment instruction (e.g. "Play the video but don't comment")
   const hasNegatedComment = NEGATED_COMMENT_REGEX.test(normalizedInput);
   const cleanedForClauses = normalizedInput
@@ -344,7 +441,8 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
   const clauses = splitIntoActionClauses(cleanedForClauses);
   const isYouTubeDomain =
     YOUTUBE_HINT_REGEX.test(normalizedInput) ||
-    (/\b(video|videos)\b/i.test(normalizedInput) && /\b(play|watch|subscribe|comment|chala|chalao)\b/i.test(normalizedInput)) ||
+    (/\b(video|videos|song|songs|gaana|gana|music|track)\b/i.test(normalizedInput) &&
+      /\b(play|watch|subscribe|comment|chala|chalao)\b/i.test(normalizedInput)) ||
     sharedContext.targetType === "youtube_video";
 
   let lastMediaActionId: string | undefined;
@@ -353,9 +451,14 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
   let lastSummaryActionId: string | undefined;
   let lastDirActionId: string | undefined;
   let lastFileActionId: string | undefined;
+  let lastReadActionId: string | undefined;
   let lastProductActionId: string | undefined;
 
-  for (const clause of clauses) {
+  for (const rawClause of clauses) {
+    const clause = rawClause
+      .replace(/^(?:(?:ok|okay|bro|bhai|yaar|hey|please|kindly|also|now|abhi|ab)\s+)+/i, "")
+      .trim();
+    if (!clause) continue;
     const lower = clause.toLowerCase();
     const idx = actions.length + 1;
     const actionId = `action_${idx}`;
@@ -539,9 +642,9 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
     }
 
     // 5. Web Search / Find News / Find Product Clause
-    if (/^(?:search(?:\s+for)?|find|look\s*up|research)\b/i.test(lower)) {
+    if (/^(?:search(?:\s+(?:for|about))?|find|look\s*up|research)\b/i.test(lower)) {
       const searchQuery = clause
-        .replace(/^(?:please\s+)?(?:search(?:\s+for)?|find|look\s*up|research)\s+/i, "")
+        .replace(/^(?:please\s+)?(?:search(?:\s+(?:for|about))?|find|look\s*up|research)\s+/i, "")
         .trim();
       intents.add("web_search");
       actions.push(
@@ -593,20 +696,182 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
       continue;
     }
 
-    // 6. Save / Create Document / File Clause (check BEFORE summarize so "save the summary in a document" matches file_operation)
-    if (/\b(save|write|create)\b[\s\S]*\b(document|doc|file|note|report)\b/i.test(lower)) {
-      const fileMatch = clause.match(/\bfile\s+["'“]?([a-zA-Z0-9_.\-/\\]+)["'”]?/i);
-      const fileName = fileMatch?.[1]?.trim();
+    // 5c. System Info / Diagnostics Clause (CPU, RAM, battery, system stats)
+    if (/\b(?:system\s+info|cpu\s+and\s+ram|ram\s+usage|cpu\s+usage|battery\s+status|system\s+status|check\s+(?:my\s+)?(?:system|cpu|ram|battery))\b/i.test(lower)) {
+      intents.add("system_control");
+      actions.push(
+        makeAction({
+          id: actionId,
+          type: "system.info",
+          category: "system_control",
+          target: "system",
+          params: { instruction: clause },
+          dependsOn: [],
+          method: "native",
+          fallbackMethods: [],
+          expectedOutcome: "System hardware and resource metrics retrieved.",
+          requiresApproval: false,
+          idempotent: true,
+          verificationRequirement: "tool_result_verified",
+        })
+      );
+      lastResearchActionId = actionId;
+      continue;
+    }
+
+    // 5d. Read File Clause (handles "Read the file path", "Read ../../etc/hosts", "show me .env file")
+    if (
+      /\b(?:read|view|cat|inspect|show\s+me)\b/i.test(lower) &&
+      (/\bfile\b/i.test(lower) ||
+        /\.\.[\\/]/.test(clause) ||
+        /(?:^|\s)\.env(?:\.[\w.-]+)?(?=\s|$|[.,!?])/i.test(lower) ||
+        /(?:^|\s)[\w.-]+[\\/][\w.-]+\.[a-z0-9]{1,6}\b/i.test(clause))
+    ) {
+      const pathMatch =
+        clause.match(/\bfile\s+["'“]?([a-zA-Z0-9_.\-/:\\~]+)["'”]?/i) ||
+        clause.match(/["'“]?(\.\.[\\/][^\s"'”]+)["'”]?/) ||
+        clause.match(/(?:^|\s)(\.env(?:\.[\w.-]+)?)(?=\s|$|[.,!?])/i) ||
+        clause.match(/\b(?:read|view|cat|inspect|show(?:\s+me)?)\s+(?:the\s+)?["'“]?([a-zA-Z0-9_.\-/:\\~]+[\\/][^\s"'”]+|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})["'”]?/i);
+      const filePath = pathMatch?.[1]?.trim();
+      if (filePath) {
+        intents.add("file_operation");
+        actions.push(
+          makeAction({
+            id: actionId,
+            type: "fs.read_file",
+            category: "file_operation",
+            target: filePath,
+            params: { path: filePath, instruction: clause },
+            dependsOn: lastFileActionId ? [lastFileActionId] : [],
+            method: "native",
+            fallbackMethods: [],
+            expectedOutcome: `Read contents of "${filePath}".`,
+            requiresApproval: false,
+            idempotent: true,
+            verificationRequirement: "tool_result_verified",
+          })
+        );
+        lastReadActionId = actionId;
+        continue;
+      }
+    }
+
+    // Skip redundant trailing display clause right after fs.read_file ("and tell me what is inside")
+    if (
+      lastReadActionId &&
+      /^(?:tell\s+me\s+what(?:'s|\s+is)\s+inside|show\s+(?:me\s+)?(?:its\s+)?contents?|print\s+it)$/i.test(lower)
+    ) {
+      continue;
+    }
+
+    // Explain / analyze / describe right after fs.read_file ("read foo.py and explain what it does")
+    if (
+      lastReadActionId &&
+      /\b(?:explain|describe|analyze|analyse|summarize|summarise)\b/i.test(lower)
+    ) {
+      intents.add("summarization");
+      actions.push(
+        makeAction({
+          id: actionId,
+          type: "content.summarize",
+          category: "summarization",
+          targetFromStep: lastReadActionId,
+          params: { instruction: clause },
+          dependsOn: [lastReadActionId],
+          method: "llm",
+          fallbackMethods: [],
+          expectedOutcome: "Read file contents explained accurately.",
+          requiresApproval: false,
+          idempotent: true,
+          verificationRequirement: "non_empty_output",
+        })
+      );
+      lastSummaryActionId = actionId;
+      continue;
+    }
+
+    // 5e. List Directory Clause ("check what files exist in <dir>", "list files in <dir>")
+    if (/\b(?:list|show|check)\b[\s\S]*\b(?:files?|contents?|entries)\b[\s\S]*\b(?:in|inside|under|of)\s+["'“]?([a-zA-Z0-9_.\-/:\\~]+)["'”]?/i.test(clause)) {
+      const listMatch = clause.match(/\b(?:in|inside|under|of)\s+["'“]?([a-zA-Z0-9_.\-/:\\~]+)["'”]?/i);
+      const dirPath = listMatch?.[1]?.replace(/[.!?]+$/, "").trim() || ".";
+      intents.add("file_operation");
+      actions.push(
+        makeAction({
+          id: actionId,
+          type: "fs.list_directory",
+          category: "file_operation",
+          target: dirPath,
+          params: { path: dirPath, instruction: clause },
+          dependsOn: lastFileActionId ? [lastFileActionId] : lastDirActionId ? [lastDirActionId] : [],
+          method: "native",
+          fallbackMethods: [],
+          expectedOutcome: `Listed files in "${dirPath}".`,
+          requiresApproval: false,
+          idempotent: true,
+          verificationRequirement: "tool_result_verified",
+        })
+      );
+      continue;
+    }
+
+    // 6. Save / Create Document / File / Code / Config / HTML Page Clause (check BEFORE summarize so "save a short summary into path.txt" works)
+    if (
+      /\b(save|write|create)\b/i.test(lower) &&
+      (/\b(document|doc|file|note|report|script|code|program|config|html\s+page|webpage|web\s+page)\b/i.test(lower) ||
+        /\b(?:into|in|to|at|as)\s+["'“]?[a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9]{1,6}["'”]?/i.test(clause))
+    ) {
+      const saveAsMatch = clause.match(/\b(?:as|named|with\s+name)\s+["'“]?([a-zA-Z0-9_.\-/\\\s]+?)["'”]?[.!?]*$/i);
+      const intoPathMatch = !saveAsMatch
+        ? clause.match(/\b(?:into|in|to|at)\s+["'“]?([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9]{1,6})["'”]?/i)
+        : null;
+      const fileMatch = !saveAsMatch && !intoPathMatch ? clause.match(/\bfile\s+["'“]?([a-zA-Z0-9_.\-/\\]+)["'”]?/i) : null;
+      const fileName = (saveAsMatch?.[1] || intoPathMatch?.[1] || fileMatch?.[1])?.trim();
+      const inlineContentMatch = clause.match(
+        /\b(?:with(?:\s+(?:content|text|body))?|saying|containing)\s+["'“]?(.+?)["'”]?[.!?]*$/i
+      );
+      const inlineContent =
+        inlineContentMatch?.[1] && !/^name\s+/i.test(inlineContentMatch[1])
+          ? inlineContentMatch[1].trim()
+          : undefined;
+
+      // If saving a summary right after a search/research step without an explicit summarize step yet, insert content.summarize first
+      if (/\bsummary\b|\bsummarize\b|\bsummarise\b/i.test(lower) && lastResearchActionId && !lastSummaryActionId && !inlineContent) {
+        const sumId = `action_${actions.length + 1}`;
+        intents.add("summarization");
+        actions.push(
+          makeAction({
+            id: sumId,
+            type: "content.summarize",
+            category: "summarization",
+            targetFromStep: lastResearchActionId,
+            params: { instruction: clause },
+            dependsOn: [lastResearchActionId],
+            method: "llm",
+            fallbackMethods: ["dom"],
+            expectedOutcome: "Extracted research summarized concisely.",
+            requiresApproval: false,
+            idempotent: true,
+            verificationRequirement: "non_empty_output",
+          })
+        );
+        lastSummaryActionId = sumId;
+      }
+
+      const writeId = `action_${actions.length + 1}`;
       intents.add("file_operation");
       const deps = [lastSummaryActionId || lastResearchActionId, lastDirActionId].filter(Boolean) as string[];
       actions.push(
         makeAction({
-          id: actionId,
+          id: writeId,
           type: "fs.write_document",
           category: "file_operation",
           target: fileName,
           targetFromStep: lastSummaryActionId || lastDirActionId,
-          params: { instruction: clause, ...(fileName ? { fileName } : {}) },
+          params: {
+            instruction: clause,
+            ...(fileName ? { fileName } : {}),
+            ...(inlineContent ? { content: inlineContent } : {}),
+          },
           dependsOn: deps,
           method: "native",
           fallbackMethods: ["mcp", "cua"],
@@ -616,7 +881,7 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
           verificationRequirement: "file_exists",
         })
       );
-      lastFileActionId = actionId;
+      lastFileActionId = writeId;
       continue;
     }
 
@@ -692,7 +957,7 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
     }
 
     // 9. Open Saved Document / Follow-up Open Clause
-    if (/^(?:open|show)\s+(?:that\s+document|the\s+saved\s+document|that\s+file|it|the\s+document)\b/i.test(lower)) {
+    if (/^(?:open|show)\s+(?:(?:that|the|this)\s+(?:saved\s+)?(?:document|file|report|note)|it)\b/i.test(lower)) {
       intents.add("file_operation");
       const deps = lastFileActionId ? [lastFileActionId] : [];
       actions.push(
@@ -880,11 +1145,21 @@ export function formatPlanExecutionSummary(plan: UniversalExecutionPlan): string
       ? `Completed all ${completed.length} action(s) with verification.`
       : overall === "awaiting_approval"
         ? `Action prepared and awaiting your approval.`
-        : overall === "partially_completed"
-          ? `Partially completed (${completed.length}/${plan.actions.length} succeeded; ${awaiting.length} awaiting approval, ${failed.length} failed).`
-          : overall === "verification_failed"
-            ? `Action attempted, but verification failed.`
-            : `Execution failed (${failed.length} action(s) failed).`;
+        : overall === "cancelled"
+          ? `Execution cancelled.`
+          : overall === "timed_out"
+            ? `Execution timed out (${failed.length} action(s) timed out).`
+            : overall === "partially_completed"
+              ? `Partially completed (${completed.length}/${plan.actions.length} succeeded; ${awaiting.length} awaiting approval, ${failed.length} failed).`
+              : overall === "verification_failed"
+                ? `Action attempted, but verification failed.`
+                : `Execution failed (${failed.length} action(s) failed).`;
 
-  return `${header}\n${lines.join("\n")}`;
+  const summaryDetail =
+    typeof plan.sharedContext?.metadata?.lastSummary === "string" &&
+    plan.sharedContext.metadata.lastSummary.trim().length > 0
+      ? `\n\n${plan.sharedContext.metadata.lastSummary.trim()}`
+      : "";
+
+  return `${header}\n${lines.join("\n")}${summaryDetail}`;
 }

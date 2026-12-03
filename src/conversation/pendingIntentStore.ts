@@ -54,18 +54,20 @@ const approvalStore = new Map<string, PendingActionApproval>();
 /** Max age for a pending intent before it automatically expires (5 minutes) */
 const PENDING_INTENT_TTL_MS = 5 * 60 * 1000;
 
-export function setPendingIntent(channel: string = "tui", pending: PendingIntent): void {
-  store.set(channel, pending);
-  log.info("Set pending intent", { channel, intent: pending.intent, fields: pending.collectedFields });
+export function setPendingIntent(channel: string = "tui", pending: PendingIntent, sessionId?: string): void {
+  const key = buildApprovalKey(channel, sessionId);
+  store.set(key, pending);
+  log.info("Set pending intent", { channel: key, intent: pending.intent, fields: pending.collectedFields });
 }
 
-export function getPendingIntent(channel: string = "tui"): PendingIntent | undefined {
-  const pending = store.get(channel);
+export function getPendingIntent(channel: string = "tui", sessionId?: string): PendingIntent | undefined {
+  const key = buildApprovalKey(channel, sessionId);
+  const pending = store.get(key);
   if (!pending) return undefined;
 
   if (Date.now() - pending.createdAt > PENDING_INTENT_TTL_MS) {
-    store.delete(channel);
-    log.info("Expired pending intent", { channel, intent: pending.intent });
+    store.delete(key);
+    log.info("Expired pending intent", { channel: key, intent: pending.intent });
     return undefined;
   }
 
@@ -106,15 +108,16 @@ export function clearPendingActionApproval(channel: string = "tui", sessionId?: 
   }
 }
 
-export function clearPendingIntent(channel: string = "tui"): void {
-  if (store.has(channel)) {
-    store.delete(channel);
-    log.info("Cleared pending intent", { channel });
+export function clearPendingIntent(channel: string = "tui", sessionId?: string): void {
+  const key = buildApprovalKey(channel, sessionId);
+  if (store.has(key)) {
+    store.delete(key);
+    log.info("Cleared pending intent", { channel: key });
   }
 }
 
-export function hasPendingIntent(channel: string = "tui"): boolean {
-  return getPendingIntent(channel) !== undefined;
+export function hasPendingIntent(channel: string = "tui", sessionId?: string): boolean {
+  return getPendingIntent(channel, sessionId) !== undefined;
 }
 
 export function isExplicitCancellation(input: string): boolean {
@@ -192,9 +195,18 @@ export function cleanPendingReminderContent(input: string): string {
 }
 
 export function isExplicitApproval(input: string): boolean {
-  const normalized = input.trim().toLowerCase().replace(/[!?.,]+$/g, "");
-  return /^(?:yes|yep|yeah|ok|okay|sure|approve|approved|confirm|confirmed|go ahead|post it|send it|submit|do it|haan|ha|kar do|bhej do)$/i.test(
-    normalized
+  const normalized = input.trim().toLowerCase().replace(/[!?.,]+$/g, "").replace(/\s+/g, " ");
+  if (!normalized || normalized.length > 90) return false;
+  if (/\b(?:no|nope|don'?t|do\s+not|cancel|stop|reject|deny|abort|mat|nahi|nhi)\b/i.test(normalized)) {
+    return false;
+  }
+  return (
+    /^(?:yes|yep|yeah|ok|okay|sure|approve|approved|confirm|confirmed|go ahead|post it|send it|submit|do it|haan|ha|kar do|kar de|bhej do)\b/i.test(
+      normalized
+    ) ||
+    /\b(?:i\s+(?:give|gave)\s+(?:you\s+)?(?:the\s+)?permission|you\s+have\s+(?:my\s+)?permission|permission\s+(?:granted|de\s+di|dedi)|go\s+ahead|approve\s+it|submit\s+(?:it|now|kar|karo)|kar\s+de|kar\s+do)\b/i.test(
+      normalized
+    )
   );
 }
 

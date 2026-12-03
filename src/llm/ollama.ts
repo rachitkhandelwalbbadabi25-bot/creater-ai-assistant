@@ -6,20 +6,55 @@ import { Ollama } from "ollama";
 import { isDev, env } from "@config/index.js";
 import { v4 as uuidv4 } from "uuid";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { createLogger } from "@utils/logger.js";
 import type { ChatResponse } from "ollama";
-import type { GenerationOptions } from "@config/models.js";
+import type { GenerationOptions, StructuredOutputFormat } from "@config/models.js";
 import { LLMError, safeAsync, type Result, withRetry } from "@utils/errorHandler.js";
 import { withTimeout } from "@utils/helpers.js";
 import { latencyTracker } from "@utils/latencyTracker.js";
 import { execSync } from "child_process";
+import { resourceLanes, type OllamaPriority } from "../runtime/resourceLanes.js";
+
+export type { OllamaPriority, StructuredOutputFormat };
+
+/**
+ * Optimal physical CPU thread count for local CPU inference.
+ * Using physical core count (e.g., 6 on a 6C/12T Ryzen 5) avoids SMT contention.
+ */
+export function resolveOptimalLocalThreads(): number {
+  const envThreads = Number(process.env.OLLAMA_NUM_THREAD);
+  if (Number.isInteger(envThreads) && envThreads >= 1 && envThreads <= 64) {
+    return envThreads;
+  }
+  const logical = os.cpus()?.length || 4;
+  return Math.max(2, Math.min(8, Math.floor(logical / 2) || 4));
+}
+
+export function buildLocalOllamaOptions(
+  options?: Partial<GenerationOptions> & { num_ctx?: number; num_thread?: number }
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {
+    num_thread: resolveOptimalLocalThreads(),
+    num_ctx: 2048,
+    ...(options ?? {}),
+  };
+  if (merged.num_thread == null) {
+    merged.num_thread = resolveOptimalLocalThreads();
+  }
+  return merged;
+}
 
 const MODULE_INSTANCE_ID = Math.random().toString(36).slice(2);
 let initCount = 0;
-console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "load", id: MODULE_INSTANCE_ID });
+if (env.ENABLE_LATENCY_AUDIT) {
+  console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "load", id: MODULE_INSTANCE_ID });
+}
 initCount++;
-console.log("[OLLAMA_INIT_COUNT]", { initCount });
+if (env.ENABLE_LATENCY_AUDIT) {
+  console.log("[OLLAMA_INIT_COUNT]", { initCount });
+}
 
 const log = createLogger("llm/ollama");
 
@@ -27,10 +62,10 @@ const client = new Ollama({ host: env.OLLAMA_BASE_URL });
 log.info("Ollama client initialized", {
   host: env.OLLAMA_BASE_URL,
   timeoutMs: env.OLLAMA_TIMEOUT_MS,
+  numThread: resolveOptimalLocalThreads(),
 });
 
 // ─── State Variables for Queueing & Latency ──────────────────────────────────────
-let queueTail: Promise<void> = Promise.resolve();
 let requestId = "";
 let activeOperations = 0;
 let startedAt = 0;
@@ -293,19 +328,22 @@ function logOllamaFinalStats(chunk: unknown): void {
   });
 }
 
-// Corrected withOllamaLock implementation with proper error handling and latency tracking
+// Corrected withOllamaLock implementation using 3-level Priority Queue (P0 > P1 > P2)
 async function withOllamaLock<T>(
   operation: string,
   context: Record<string, unknown>,
-  task: () => Promise<T>
+  task: () => Promise<T>,
+  priority: OllamaPriority = "active"
 ): Promise<T> {
-  requestId = `${operation}-${++operationSeq}`;
-  console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "start", id: MODULE_INSTANCE_ID, requestId });
-  const queuedAt = Date.now();
+  const localReqId = `${operation}-${++operationSeq}`;
+  requestId = localReqId;
+  if (env.ENABLE_LATENCY_AUDIT) {
+    console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "start", id: MODULE_INSTANCE_ID, requestId: localReqId, priority });
+  }
 
   // Initialize latency record if auditing enabled
   if (env.ENABLE_LATENCY_AUDIT) {
-    latencyMap.set(requestId, {
+    latencyMap.set(localReqId, {
       lockWait: 0,
       queueWait: 0,
       httpStart: 0,
@@ -316,77 +354,55 @@ async function withOllamaLock<T>(
   }
 
   // REQUEST_START log
-  if (isDev) log.debug('[REQUEST_START]', { requestId, operation, ...context });
+  if (isDev) log.debug('[REQUEST_START]', { requestId: localReqId, operation, priority, ...context });
 
-  // Queue handling (simple mutex using promise chain)
-  const waitForTurn = queueTail;
-  let release!: () => void;
-  queueTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { value } = await resourceLanes.ollama.run(priority, localReqId, async () => {
+    requestId = localReqId;
+    activeOperations++;
+    startedAt = Date.now();
 
-  await waitForTurn;
-
-  // Record queue wait duration
-  const queueWait = Date.now() - queuedAt;
-  if (env.ENABLE_LATENCY_AUDIT) {
-    const map = latencyMap.get(requestId);
-    if (map) map.queueWait = queueWait;
-  }
-
-  activeOperations++;
-  startedAt = Date.now();
-  // Record lock wait duration (time after queue release before start)
-  const lockWait = startedAt - queuedAt - queueWait;
-  if (env.ENABLE_LATENCY_AUDIT) {
-    const map = latencyMap.get(requestId);
-    if (map) map.lockWait = lockWait;
-  }
-
-  log.info("Ollama operation started", {
-    requestId,
-    operation,
-    waitMs: Date.now() - queuedAt,
-    activeOperations,
-    ...context,
-  });
-
-
-  try {
-    const result = await task();
-
-    // Record total generation duration
-    if (env.ENABLE_LATENCY_AUDIT) {
-      const map = latencyMap.get(requestId);
-      if (map) map.generation = Date.now() - startedAt;
-    }
-
-    // Write report and clean up
-    if (env.ENABLE_LATENCY_AUDIT) {
-      latencyTracker.report(requestId, latencyMap.get(requestId) ?? {});
-      latencyMap.delete(requestId);
-    }
-
-    return result;
-  } catch (error) {
-    const normalized = normalizeOllamaError(error, {
-      requestId,
+    log.info("Ollama operation started", {
+      requestId: localReqId,
       operation,
-      durationMs: Date.now() - startedAt,
+      priority,
+      activeOperations,
       ...context,
     });
-    log.error("Ollama operation failed", normalized, {
-      requestId,
-      operation,
-      ...getErrorContext(error),
-      ...context,
-    });
-    throw normalized;
-  } finally {
-    console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "end", id: MODULE_INSTANCE_ID, requestId });
-    activeOperations = Math.max(0, activeOperations - 1);
-    release();
-  }
+
+    try {
+      const result = await task();
+
+      if (env.ENABLE_LATENCY_AUDIT) {
+        const map = latencyMap.get(localReqId);
+        if (map) map.generation = Date.now() - startedAt;
+        latencyTracker.report(localReqId, latencyMap.get(localReqId) ?? {});
+        latencyMap.delete(localReqId);
+      }
+
+      return result;
+    } catch (error) {
+      const normalized = normalizeOllamaError(error, {
+        requestId: localReqId,
+        operation,
+        durationMs: Date.now() - startedAt,
+        ...context,
+      });
+      log.error("Ollama operation failed", normalized, {
+        requestId: localReqId,
+        operation,
+        ...getErrorContext(error),
+        ...context,
+      });
+      throw normalized;
+    } finally {
+      if (env.ENABLE_LATENCY_AUDIT) {
+        console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "end", id: MODULE_INSTANCE_ID, requestId: localReqId });
+      }
+      activeOperations = Math.max(0, activeOperations - 1);
+    }
+  });
+
+  return value;
 }
 
 
@@ -430,18 +446,31 @@ export async function checkOllamaHealth(): Promise<Result<string[]>> {
   });
 }
 
+const verifiedModelsCache = new Map<string, number>();
+const VERIFIED_MODEL_TTL_MS = 5 * 60 * 1000;
+
 export async function ensureModel(modelName: string): Promise<void> {
+  const cachedAt = verifiedModelsCache.get(modelName.toLowerCase());
+  if (cachedAt && Date.now() - cachedAt < VERIFIED_MODEL_TTL_MS) {
+    return;
+  }
+
   await withOllamaLock('ensureModel', { modelName }, async () => {
     if (isDev) log.debug('[ENSURE_MODEL_START]', { requestId, pid: process.pid, modelName });
     
     const models = await listOllamaModels();
-console.log("[ENSURE_MODEL]", { modelName, models });
+    if (env.ENABLE_LATENCY_AUDIT) console.log("[ENSURE_MODEL]", { modelName, models });
     const hasTag = modelName.includes(":");
     const normalizedName = hasTag ? modelName : `${modelName}:latest`;
     const exists = models.some(m => {
       const mNorm = m.includes(":") ? m : `${m}:latest`;
       return mNorm.toLowerCase() === normalizedName.toLowerCase() || m.toLowerCase() === modelName.toLowerCase();
     });
+
+    if (exists) {
+      verifiedModelsCache.set(modelName.toLowerCase(), Date.now());
+      return;
+    }
 
     if (!exists) {
       if (isDev) log.debug('Model pull starting', { modelName });
@@ -468,15 +497,180 @@ console.log("[ENSURE_MODEL]", { modelName, models });
 // -------------------------------------------------------------------------------
 
 export interface ChatMessage {
-  role: "system" | "user" | "assistant";
+  role: "system" | "user" | "assistant" | "tool";
   content: string;
+  tool_calls?: Array<{
+    function: {
+      name: string;
+      arguments: Record<string, unknown>;
+    };
+  }>;
+  tool_name?: string;
+}
+
+export interface ToolSchemaDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: {
+      type: "object";
+      properties: Record<string, { type: string; description: string; enum?: string[] }>;
+      required?: string[];
+    };
+  };
+}
+
+export interface NativeToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ChatWithToolsOptions {
+  model: string;
+  messages: ChatMessage[];
+  tools: ToolSchemaDefinition[];
+  options?: Partial<GenerationOptions>;
+}
+
+export interface ChatWithToolsResult {
+  content: string;
+  toolCalls: NativeToolCall[];
+  finishReason: "tool_calls" | "stop";
+}
+
+function extractFallbackToolCallsFromContent(
+  content: string,
+  allowedToolNames: Set<string>
+): NativeToolCall[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+
+  const candidates: string[] = [];
+  const xmlMatches = trimmed.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi);
+  for (const m of xmlMatches) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  if (candidates.length === 0 && trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  }
+
+  const parsedCalls: NativeToolCall[] = [];
+  for (const raw of candidates) {
+    try {
+      const obj = JSON.parse(raw) as {
+        name?: string;
+        tool?: string;
+        arguments?: Record<string, unknown> | string;
+        params?: Record<string, unknown>;
+      };
+      const name = obj.name || obj.tool;
+      if (!name || !allowedToolNames.has(name)) continue;
+      let args: Record<string, unknown> = {};
+      if (typeof obj.arguments === "string") {
+        args = JSON.parse(obj.arguments) as Record<string, unknown>;
+      } else if (obj.arguments && typeof obj.arguments === "object") {
+        args = obj.arguments;
+      } else if (obj.params && typeof obj.params === "object") {
+        args = obj.params;
+      }
+      parsedCalls.push({
+        id: `call_${Date.now()}_${parsedCalls.length + 1}`,
+        name,
+        arguments: args,
+      });
+    } catch {
+      // Ignore non-JSON prose
+    }
+  }
+  return parsedCalls;
+}
+
+export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: OllamaPriority }): Promise<ChatWithToolsResult> {
+  cancelOllamaWarmup("chatWithTools request started");
+  await ensureModel(opts.model);
+
+  const allowedToolNames = new Set(opts.tools.map((t) => t.function.name));
+  const runtimeOptions = buildLocalOllamaOptions(opts.options);
+
+  return await withOllamaLock(
+    "chatWithTools",
+    { model: opts.model, messageCount: opts.messages.length, toolCount: opts.tools.length },
+    async () => {
+      const response = await withRetry(
+        async () => {
+          const result = await withTimeout(
+            client.chat({
+              model: opts.model,
+              messages: opts.messages,
+              tools: opts.tools,
+              options: runtimeOptions,
+              keep_alive: env.OLLAMA_KEEP_ALIVE,
+              stream: false,
+            } as any),
+            env.OLLAMA_TIMEOUT_MS,
+            `Tool chat with ${opts.model}`
+          );
+          return result as unknown as ChatResponse & {
+            message?: {
+              content?: string;
+              tool_calls?: Array<{
+                function?: { name?: string; arguments?: Record<string, unknown> | string };
+              }>;
+            };
+          };
+        },
+        2,
+        800
+      );
+
+      const content = (response.message?.content ?? "").trim();
+      const rawCalls = Array.isArray(response.message?.tool_calls) ? response.message.tool_calls : [];
+      const toolCalls: NativeToolCall[] = [];
+
+      for (const rc of rawCalls) {
+        const name = rc?.function?.name;
+        if (!name) continue;
+        let args: Record<string, unknown> = {};
+        if (typeof rc.function?.arguments === "string") {
+          try {
+            args = JSON.parse(rc.function.arguments) as Record<string, unknown>;
+          } catch {
+            args = {};
+          }
+        } else if (rc.function?.arguments && typeof rc.function.arguments === "object") {
+          args = rc.function.arguments;
+        }
+        toolCalls.push({
+          id: `call_${Date.now()}_${toolCalls.length + 1}`,
+          name,
+          arguments: args,
+        });
+      }
+
+      if (toolCalls.length === 0 && content) {
+        const fallbackCalls = extractFallbackToolCallsFromContent(content, allowedToolNames);
+        if (fallbackCalls.length > 0) {
+          return { content: "", toolCalls: fallbackCalls, finishReason: "tool_calls" };
+        }
+      }
+
+      return {
+        content,
+        toolCalls,
+        finishReason: toolCalls.length > 0 ? "tool_calls" : "stop",
+      };
+    }
+  );
 }
 
 export interface ChatOptions {
   model: string;
   messages: ChatMessage[];
   options?: Partial<GenerationOptions>;
-  format?: "json";
+  format?: StructuredOutputFormat;
+  priority?: OllamaPriority;
   stream?: false;
 }
 
@@ -484,97 +678,98 @@ export async function chat(opts: ChatOptions): Promise<string> {
   cancelOllamaWarmup("chat request started");
   await ensureModel(opts.model);
 
+  const runtimeOptions = buildLocalOllamaOptions(opts.options);
+  const formatKind = typeof opts.format === "object" ? "json_schema" : (opts.format ?? "text");
+
   log.llm("Prompt received", {
     operation: "chat",
     model: opts.model,
     messageCount: opts.messages.length,
     lastMsg: opts.messages[opts.messages.length - 1]?.content.slice(0, 100),
-    format: opts.format ?? "text",
+    format: formatKind,
   });
 
-  return await withOllamaLock("chat", { model: opts.model, messageCount: opts.messages.length }, async () => {
-    const response = await withRetry(
-      async () => {
-        log.info("Chat inference started", {
-          model: opts.model,
-          messageCount: opts.messages.length,
-          stream: false,
-        });
-
-        // Record HTTP request start (just before actual client call)
-        if (env.ENABLE_LATENCY_AUDIT) {
-          const map = latencyMap.get(requestId);
-          if (map) map.httpStart = Date.now() - startedAt;
-        }
-
-        logPromptAudit(opts.messages);
-        logOllamaRequestShape("chat", {
-          model: opts.model,
-          stream: false,
-          keepAlive: env.OLLAMA_KEEP_ALIVE,
-          options: opts.options,
-          messages: opts.messages,
-        });
-        const t0 = performance.now();
-        console.log("[BEFORE_CHAT]");
-        const psBefore = await client.ps();
-        console.log("[PS_BEFORE]", psBefore);
-        const result = await withTimeout(
-          client.chat({
+  return await withOllamaLock(
+    "chat",
+    { model: opts.model, messageCount: opts.messages.length, format: formatKind },
+    async () => {
+      const response = await withRetry(
+        async () => {
+          log.info("Chat inference started", {
             model: opts.model,
-            messages: opts.messages,
-            options: opts.options,
-            format: opts.format,
-            keep_alive: env.OLLAMA_KEEP_ALIVE,
+            messageCount: opts.messages.length,
             stream: false,
-          } as any),
-          env.OLLAMA_TIMEOUT_MS,
-          `Chat with ${opts.model}`
-        );
-        console.log("[NON_STREAM_TOTAL_MS]", Math.round(performance.now() - t0));
-        console.log("[AFTER_CHAT]");
-        const psAfter = await client.ps();
-        console.log("[PS_AFTER]", psAfter);
-        return result as unknown as ChatResponse;
-      },
-      2,
-      1000
-    );
+            format: formatKind,
+          });
 
-    const content = response.message?.content ?? "";
-    const trimmed = content.trim();
-    logOllamaFinalStats(response);
+          if (env.ENABLE_LATENCY_AUDIT) {
+            const map = latencyMap.get(requestId);
+            if (map) map.httpStart = Date.now() - startedAt;
+            logPromptAudit(opts.messages);
+            logOllamaRequestShape("chat", {
+              model: opts.model,
+              stream: false,
+              keepAlive: env.OLLAMA_KEEP_ALIVE,
+              options: runtimeOptions as OllamaRuntimeOptions,
+              messages: opts.messages,
+            });
+          }
 
-    log.info("Chat inference ended", {
-      model: opts.model,
-      tokens: response.eval_count,
-      duration:
-        response.total_duration != null
-          ? `${(Number(response.total_duration) / 1e9).toFixed(2)}s`
-          : "unknown",
-      stream: false,
-    });
+          const t0 = performance.now();
+          if (env.ENABLE_LATENCY_AUDIT) {
+            const psBefore = await client.ps();
+            console.log("[PS_BEFORE]", psBefore);
+          }
 
-    // Execute ollama ps after response generation
-    try {
-      const psResult = execSync("ollama ps", { timeout: 3000 }).toString().trim();
-      console.log("[OLLAMA_PS_OUTPUT]", psResult);
-      const lines = psResult.split("\n");
-      if (lines.length > 1) {
-        const headers = lines[0].trim().split(/\s+/);
-        for (const row of lines.slice(1)) {
-          const cols = row.trim().split(/\s+/);
-          const obj: Record<string, string> = {};
-          headers.forEach((h, i) => { obj[h] = cols[i]; });
-          console.log("[OLLAMA_PS_ROW]", obj);
+          const result = await withTimeout(
+            client.chat({
+              model: opts.model,
+              messages: opts.messages,
+              options: runtimeOptions,
+              format: opts.format,
+              keep_alive: env.OLLAMA_KEEP_ALIVE,
+              stream: false,
+            } as any),
+            env.OLLAMA_TIMEOUT_MS,
+            `Chat with ${opts.model}`
+          );
+
+          if (env.ENABLE_LATENCY_AUDIT) {
+            console.log("[NON_STREAM_TOTAL_MS]", Math.round(performance.now() - t0));
+            const psAfter = await client.ps();
+            console.log("[PS_AFTER]", psAfter);
+          }
+          return result as unknown as ChatResponse;
+        },
+        2,
+        1000
+      );
+
+      const content = response.message?.content ?? "";
+      if (env.ENABLE_LATENCY_AUDIT) {
+        logOllamaFinalStats(response);
+        try {
+          const psResult = execSync("ollama ps", { timeout: 3000 }).toString().trim();
+          console.log("[OLLAMA_PS_OUTPUT]", psResult);
+        } catch {
+          // Non-fatal diagnostic check
         }
       }
-    } catch (e) {
-      console.warn("Failed to run ollama ps", e);
-    }
 
-    return content.trim();
-  });
+      log.info("Chat inference ended", {
+        model: opts.model,
+        tokens: response.eval_count,
+        duration:
+          response.total_duration != null
+            ? `${(Number(response.total_duration) / 1e9).toFixed(2)}s`
+            : "unknown",
+        stream: false,
+      });
+
+      return content.trim();
+    },
+    opts.priority ?? "active"
+  );
 }
 export async function chatStream(
   opts: Omit<ChatOptions, "stream">,
@@ -583,6 +778,8 @@ export async function chatStream(
   cancelOllamaWarmup("chat stream request started");
   await ensureModel(opts.model);
 
+  const runtimeOptions = buildLocalOllamaOptions(opts.options);
+
   log.llm("Prompt received", {
     operation: "chatStream",
     model: opts.model,
@@ -590,109 +787,103 @@ export async function chatStream(
     lastMsg: opts.messages[opts.messages.length - 1]?.content.slice(0, 100),
     stream: true,
   });
-  console.log("MESSAGE COUNT:", opts.messages.length);
 
-  console.log(
-    "TOTAL MESSAGE SIZE:",
-    JSON.stringify(opts.messages).length
-  );
-
-  return await withOllamaLock("chatStream", { model: opts.model, messageCount: opts.messages.length }, async () => {
-    // Record HTTP request start for stream
-    if (env.ENABLE_LATENCY_AUDIT) {
-      const map = latencyMap.get(requestId);
-      if (map) map.httpStart = Date.now() - startedAt;
-    }
-    console.log("MODEL:", opts.model);
-    console.log("OPTIONS:", opts.options);
-
-    logPromptAudit(opts.messages);
-    logOllamaRequestShape("chatStream", {
-      model: opts.model,
-      stream: true,
-      keepAlive: env.OLLAMA_KEEP_ALIVE,
-      options: opts.options,
-      messages: opts.messages,
-    });
-    const t0 = performance.now();
-    console.time("OLLAMA_CHAT");
-    const stream = (await withTimeout(
-      client.chat({
-        model: opts.model,
-        messages: opts.messages,
-        options: opts.options,
-        keep_alive: env.OLLAMA_KEEP_ALIVE,
-        stream: true,
-      } as any),
-      env.OLLAMA_TIMEOUT_MS,
-      `Chat stream connection with ${opts.model}`
-    )) as AsyncIterable<ChatResponse>;
-    console.timeEnd("OLLAMA_CHAT");
-    console.log("[STREAM_OBJECT_MS]", Math.round(performance.now() - t0));
-    log.info("Stream started", {
-      model: opts.model,
-      stream: true,
-      messageCount: opts.messages.length,
-    });
-
-    let full = "";
-    let firstTokenRecorded = false;
-    try {
-      for await (const chunk of stream as AsyncIterable<ChatResponse>) {
-        const token = chunk.message?.content ?? "";
-        full += token;
-        // Record first token time
-        if (!firstTokenRecorded && token.length > 0) {
-          firstTokenRecorded = true;
-          console.log("[FIRST_TOKEN_MS]", Math.round(performance.now() - t0));
-          if (env.ENABLE_LATENCY_AUDIT) {
-            const map = latencyMap.get(requestId);
-            if (map) map.firstToken = Date.now() - startedAt;
-          }
-        }
-        if ((chunk as ChatResponse & { done?: boolean }).done) {
-          logOllamaFinalStats(chunk);
-        }
-        try {
-          onToken(token);
-        } catch (callbackError) {
-          log.warn("Token callback failed", {
-            model: opts.model,
-            error: callbackError instanceof Error ? callbackError.message : String(callbackError),
-          });
-        }
-      }
-    } catch (error) {
-      // ─── Rule 8: Runner crash detection ──────────────────────────────────────
-      if (isRunnerCrashError(error)) {
-        await captureRunnerCrashDiagnostics({
-          payloadChars: JSON.stringify(opts.messages).length,
-          messageCount: opts.messages.length,
-          model: opts.model,
-          options: opts.options as Record<string, unknown>,
-        });
-      }
-      throw normalizeOllamaError(error, {
-        operation: "chatStream",
-        model: opts.model,
-        stream: true,
-      });
-    } finally {
-      log.info("Stream ended", {
-        model: opts.model,
-        stream: true,
-        outputChars: full.length,
-      });
+  return await withOllamaLock(
+    "chatStream",
+    { model: opts.model, messageCount: opts.messages.length },
+    async () => {
       if (env.ENABLE_LATENCY_AUDIT) {
         const map = latencyMap.get(requestId);
-        if (map) map.streamComplete = Date.now() - startedAt;
-        latencyTracker.report(requestId, latencyMap.get(requestId) ?? {});
-        latencyMap.delete(requestId);
+        if (map) map.httpStart = Date.now() - startedAt;
+        logPromptAudit(opts.messages);
+        logOllamaRequestShape("chatStream", {
+          model: opts.model,
+          stream: true,
+          keepAlive: env.OLLAMA_KEEP_ALIVE,
+          options: runtimeOptions as OllamaRuntimeOptions,
+          messages: opts.messages,
+        });
       }
-    }
+      const t0 = performance.now();
+      const stream = (await withTimeout(
+        client.chat({
+          model: opts.model,
+          messages: opts.messages,
+          options: runtimeOptions,
+          format: opts.format,
+          keep_alive: env.OLLAMA_KEEP_ALIVE,
+          stream: true,
+        } as any),
+        env.OLLAMA_TIMEOUT_MS,
+        `Chat stream connection with ${opts.model}`
+      )) as AsyncIterable<ChatResponse>;
+      if (env.ENABLE_LATENCY_AUDIT) {
+        console.log("[STREAM_OBJECT_MS]", Math.round(performance.now() - t0));
+      }
+      log.info("Stream started", {
+        model: opts.model,
+        stream: true,
+        messageCount: opts.messages.length,
+      });
 
-    return full.trim();
-  });
+      let full = "";
+      let firstTokenRecorded = false;
+      try {
+        for await (const chunk of stream as AsyncIterable<ChatResponse>) {
+          const token = chunk.message?.content ?? "";
+          full += token;
+          if (!firstTokenRecorded && token.length > 0) {
+            firstTokenRecorded = true;
+            if (env.ENABLE_LATENCY_AUDIT) {
+              console.log("[FIRST_TOKEN_MS]", Math.round(performance.now() - t0));
+              const map = latencyMap.get(requestId);
+              if (map) map.firstToken = Date.now() - startedAt;
+            }
+          }
+          if (env.ENABLE_LATENCY_AUDIT && (chunk as ChatResponse & { done?: boolean }).done) {
+            logOllamaFinalStats(chunk);
+          }
+          try {
+            onToken(token);
+          } catch (callbackError) {
+            log.warn("Token callback failed", {
+              model: opts.model,
+              error: callbackError instanceof Error ? callbackError.message : String(callbackError),
+            });
+          }
+        }
+      } catch (error) {
+        if (isRunnerCrashError(error)) {
+          await captureRunnerCrashDiagnostics({
+            payloadChars: JSON.stringify(opts.messages).length,
+            messageCount: opts.messages.length,
+            model: opts.model,
+            options: runtimeOptions,
+          });
+        }
+        throw normalizeOllamaError(error, {
+          operation: "chatStream",
+          model: opts.model,
+          stream: true,
+        });
+      } finally {
+        log.info("Stream ended", {
+          model: opts.model,
+          stream: true,
+          outputChars: full.length,
+        });
+        if (env.ENABLE_LATENCY_AUDIT) {
+          const map = latencyMap.get(requestId);
+          if (map) map.streamComplete = Date.now() - startedAt;
+          latencyTracker.report(requestId, latencyMap.get(requestId) ?? {});
+          latencyMap.delete(requestId);
+        }
+      }
+
+      return full.trim();
+    },
+    opts.priority ?? "interactive"
+  );
 }
 
 
@@ -735,7 +926,8 @@ export async function generate(
           client.generate({
             model,
             prompt,
-            options,
+            options: buildLocalOllamaOptions(options),
+            keep_alive: env.OLLAMA_KEEP_ALIVE,
             stream: false,
           } as any),
           env.OLLAMA_TIMEOUT_MS,
@@ -786,6 +978,7 @@ export async function embed(texts: string | string[], model?: string): Promise<n
         const result = await client.embed({
           model: embedModel,
           input,
+          keep_alive: env.OLLAMA_KEEP_ALIVE,
         } as any);
         return result;
       },

@@ -91,7 +91,8 @@ const FAST_TOOLS: Record<string, ToolHandler> = {
   // "browser.navigate" now uses Playwright via heavy loader
   // Removed fast tool mapping to avoid OS-level URL opening
   "editor.open_file": (params) => editorTools.openInVSCode(params.path as string, params.line as number | undefined),
-  "git.status": (params) => editorTools.gitStatus(params.repo_path as string),
+  "git.status": (params) =>
+    editorTools.gitStatus((params.repo_path as string) || (params.cwd as string) || process.cwd()),
   "git.commit": (params) => editorTools.gitCommit(params.repo_path as string, params.message as string),
   "system.diagnostics": async () => {
     const { getDashboard } = await import("../monitoring/dashboard.js");
@@ -174,6 +175,9 @@ const FAST_TOOLS: Record<string, ToolHandler> = {
       startUrl: params.startUrl as string | undefined,
       maxSteps: params.maxSteps as number | undefined,
       dryRun: params.dryRun as boolean | undefined,
+      formData: params.formData as Record<string, string> | undefined,
+      requireApprovalForSubmit: params.requireApprovalForSubmit as boolean | undefined,
+      approved: params.approved as boolean | undefined,
     });
   },
   "social.send_message": async (params) => {
@@ -183,6 +187,10 @@ const FAST_TOOLS: Record<string, ToolHandler> = {
       goal,
       dryRun: params.dryRun as boolean | undefined,
     });
+  },
+  "web.search": async (params) => {
+    const { performWebSearch } = await import("./external/webSearch.js");
+    return performWebSearch(String(params.query || ""), typeof params.maxResults === "number" ? params.maxResults : 6);
   },
 };
 

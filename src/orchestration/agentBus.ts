@@ -11,6 +11,9 @@ import { initWorkflow, setWorkflowStatus, appendStepResult } from "../orchestrat
 export interface AgentMessage {
   userGoal: string; // original user input
   requestId: string;
+  channel?: "tui" | "telegram" | "voice" | "web";
+  sessionId?: string;
+  onProgress?: (token: string) => void;
 }
 
 /** Generic result wrapper for agents */
@@ -49,6 +52,9 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
     // Build shared context
     const context: AgentSharedContext = {
       requestId: taskId,
+      channel: message.channel ?? "tui",
+      sessionId: message.sessionId,
+      onProgress: message.onProgress,
       executionMode,
     };
 
@@ -63,12 +69,14 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
     const requiredAgents = (plannerOutput.requiredAgents as string[]) || [];
     const executionPlan: AgentExecutionPlan = { agents: requiredAgents };
 
-    // Sequential execution of each agent tracked in internalOrchestrator
-    for (const agentName of executionPlan.agents) {
-      if (agentName === "responseComposer" || agentName === "plannerAgent") continue;
+    // Run independent analysis agents (memoryAgent + reasoningAgent) in parallel when both are scheduled
+    const remainingAgents = executionPlan.agents.filter(
+      (a) => a !== "responseComposer" && a !== "plannerAgent" && Boolean(agentRegistry[a])
+    );
+
+    const runSingleAgent = async (agentName: string) => {
       const agentEntry = agentRegistry[agentName];
-      if (!agentEntry) continue;
-      
+      if (!agentEntry) return;
       const fn = agentEntry.agentFn as any;
       try {
         const res = await fn(context);
@@ -79,6 +87,30 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
         appendStepResult(taskId, { stepId: agentName, status: "failed", error: String(err) });
         throw err;
       }
+    };
+
+    const parallelPrefix = ["memoryAgent", "reasoningAgent"].filter((name) => remainingAgents.includes(name));
+    if (parallelPrefix.length > 1) {
+      const settled = await Promise.allSettled(parallelPrefix.map((name) => runSingleAgent(name)));
+      const errors: string[] = [];
+      settled.forEach((outcome, idx) => {
+        if (outcome.status === "rejected") {
+          errors.push(`${parallelPrefix[idx]}: ${String(outcome.reason)}`);
+        }
+      });
+      if (errors.length === parallelPrefix.length) {
+        throw new Error(`Analysis agents failed: ${errors.join("; ")}`);
+      }
+      if (errors.length > 0) {
+        (context as any).partialAgentErrors = errors;
+      }
+    } else if (parallelPrefix.length === 1) {
+      await runSingleAgent(parallelPrefix[0]!);
+    }
+
+    for (const agentName of remainingAgents) {
+      if (parallelPrefix.includes(agentName)) continue;
+      await runSingleAgent(agentName);
     }
 
     // Finally compose response
@@ -87,8 +119,20 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
     const finalResponse = (finalRes as any).result;
     appendStepResult(taskId, { stepId: "responseComposer", status: "completed", output: finalResponse });
 
-    setWorkflowStatus(taskId, "completed");
-    logPerf(log, "Agent bus completed via internal orchestrator", start, { totalMs: nowMs() - start });
+    const execOut = (context as any).executionAgentOutput;
+    const verifyOut = (context as any).verifierAgentOutput;
+    const workflowFailed =
+      execOut?.success === false ||
+      verifyOut?.success === false ||
+      execOut?.universalPlan?.overallStatus === "failed" ||
+      execOut?.universalPlan?.overallStatus === "timed_out" ||
+      execOut?.universalPlan?.overallStatus === "cancelled";
+
+    setWorkflowStatus(taskId, workflowFailed ? "failed" : "completed");
+    logPerf(log, "Agent bus completed via internal orchestrator", start, {
+      totalMs: nowMs() - start,
+      status: workflowFailed ? "failed" : "completed",
+    });
     return finalResponse;
   } catch (error) {
     setWorkflowStatus(taskId, "failed");

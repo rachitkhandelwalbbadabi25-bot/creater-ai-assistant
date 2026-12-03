@@ -2,6 +2,7 @@
 import { newContext, newPage, closeBrowser, isCDPConnected } from './browserClient.js';
 import { Page, BrowserContext } from 'playwright';
 import { v4 as uuidv4 } from 'uuid';
+import { resourceLanes } from '../../runtime/resourceLanes.js';
 
 class BrowserSessionManager {
   private tabs: Map<string, { context: BrowserContext; page: Page; isCDP?: boolean; keepOpen?: boolean }> = new Map();
@@ -41,45 +42,55 @@ class BrowserSessionManager {
 
   async navigate(tabId: string, url: string, timeoutMs: number = 8000): Promise<void> {
     this.resetIdleTimer();
-    const page = this.getPage(tabId);
-    if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
-    console.log(`[PAGE_GOTO] ${url}`);
-    try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.log(`[PAGE_GOTO_WARNING] domcontentloaded timed out or redirected: ${msg}. Proceeding to DOM evaluation.`);
-    }
+    await resourceLanes.browser.run(tabId, async () => {
+      const page = this.getPage(tabId);
+      if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
+      console.log(`[PAGE_GOTO] ${url}`);
+      try {
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.log(`[PAGE_GOTO_WARNING] domcontentloaded timed out or redirected: ${msg}. Proceeding to DOM evaluation.`);
+      }
+    });
   }
 
   async search(tabId: string, query: string): Promise<void> {
     this.resetIdleTimer();
-    const page = this.getPage(tabId);
-    if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
-    const inputSelector = 'textarea[name="q"], input[name="q"]';
-    await page.waitForSelector(inputSelector, { timeout: 10000 });
-    await page.fill(inputSelector, query);
-    await page.keyboard.press('Enter');
-    console.log(`[SEARCH_EXECUTED] ${query}`);
-    await page.waitForTimeout(3000);
+    await resourceLanes.browser.run(tabId, async () => {
+      const page = this.getPage(tabId);
+      if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
+      const inputSelector = 'textarea[name="q"], input[name="q"]';
+      await page.waitForSelector(inputSelector, { timeout: 10000 });
+      await page.fill(inputSelector, query);
+      await page.keyboard.press('Enter');
+      console.log(`[SEARCH_EXECUTED] ${query}`);
+      await page.waitForTimeout(3000);
+    });
   }
 
   async extractText(tabId: string): Promise<string> {
     this.resetIdleTimer();
-    const page = this.getPage(tabId);
-    if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
-    const text = await page.evaluate(() => document.body.innerText);
-    console.log('[SUMMARY_EXTRACTED]');
-    return text;
+    const res = await resourceLanes.browser.run(tabId, async () => {
+      const page = this.getPage(tabId);
+      if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
+      const text = await page.evaluate(() => document.body.innerText);
+      console.log('[SUMMARY_EXTRACTED]');
+      return text;
+    });
+    return res ?? '';
   }
 
   async takeScreenshot(tabId: string, savePath: string, fullPage: boolean = false): Promise<string> {
     this.resetIdleTimer();
-    const page = this.getPage(tabId);
-    if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
-    await page.screenshot({ path: savePath, fullPage });
-    console.log(`[SCREENSHOT_SAVED] ${savePath}`);
-    return savePath;
+    const res = await resourceLanes.browser.run(tabId, async () => {
+      const page = this.getPage(tabId);
+      if (!page) throw new Error(`No active browser page for tab: ${tabId}`);
+      await page.screenshot({ path: savePath, fullPage });
+      console.log(`[SCREENSHOT_SAVED] ${savePath}`);
+      return savePath;
+    });
+    return res ?? savePath;
   }
 
   async executeOnPage<T>(fn: (page: Page) => Promise<T>, tabId?: string): Promise<T> {
@@ -92,8 +103,11 @@ class BrowserSessionManager {
     }
 
     try {
-      const page = this.getPage(activeTabId)!;
-      return await fn(page);
+      const result = await resourceLanes.browser.run(activeTabId, async () => {
+        const page = this.getPage(activeTabId!)!;
+        return await fn(page);
+      });
+      return result as T;
     } finally {
       if (autoClose && activeTabId) {
         await this.closeTab(activeTabId).catch(() => {});

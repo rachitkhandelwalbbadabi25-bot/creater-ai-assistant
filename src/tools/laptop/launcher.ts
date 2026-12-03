@@ -415,7 +415,7 @@ export async function openUrlInBrowser(browser: string, targetUrl: string): Prom
       cmd: [exe, targetUrl],
       stdout: "pipe",
       stderr: "pipe",
-      windowsHide: true,
+      windowsHide: false,
     });
     const earlyExit = await Promise.race([
       proc.exited.then(async (code) => ({

@@ -3,7 +3,9 @@
 import { processMessageStreaming } from "@graph/supervisor.js";
 import { getAppStats } from "@utils/stats.js";
 import { getSystemInfo } from "@tools/laptop/system.js";
-import { db } from "@memory/db.js";
+import { db, initDatabase } from "@memory/db.js";
+import { env } from "@config/index.js";
+import { loadPersistedSettings, setSetting } from "@config/settings.js";
 
 export interface MemoryFactRow {
   id: string;
@@ -151,14 +153,81 @@ export async function getAnalyticsAction() {
   }
 }
 
+export interface AssistantSettingsPayload {
+  llmProvider?: string;
+  defaultModel?: string;
+  safetyMode?: string;
+  proactive?: boolean;
+  anthropicApiKey?: string;
+  openaiApiKey?: string;
+  geminiApiKey?: string;
+  deepseekApiKey?: string;
+  grokApiKey?: string;
+}
+
 /**
- * Updates application settings.
+ * Reads current persisted settings without exposing raw API key secrets.
  */
-export async function updateSettingsAction(settings: Record<string, unknown>) {
+export async function getSettingsAction() {
   try {
-    // In a real app, you might save these to a config file or DB.
-    // For now, we'll return success to simulate the state update.
-    console.log("Updating settings:", settings);
+    initDatabase();
+    loadPersistedSettings();
+    return {
+      success: true,
+      data: {
+        llmProvider: env.LLM_PROVIDER || "local",
+        defaultModel: env.DEFAULT_MODEL || "",
+        safetyMode: env.SAFETY_MODE || "strict",
+        proactive: Boolean(env.PROACTIVE_ENABLED),
+        keysConfigured: {
+          anthropic: Boolean(env.ANTHROPIC_API_KEY),
+          openai: Boolean(env.OPENAI_API_KEY),
+          gemini: Boolean(env.GEMINI_API_KEY),
+          deepseek: Boolean(env.DEEPSEEK_API_KEY),
+          grok: Boolean(env.GROK_API_KEY),
+        },
+      },
+    };
+  } catch (error: unknown) {
+    return { success: false, error: getErrorMessage(error) };
+  }
+}
+
+/**
+ * Updates application settings and persists them to SQLite + runtime env.
+ */
+export async function updateSettingsAction(settings: AssistantSettingsPayload) {
+  try {
+    initDatabase();
+    if (typeof settings.llmProvider === "string" && settings.llmProvider.trim()) {
+      setSetting("LLM_PROVIDER", settings.llmProvider.trim());
+    }
+    if (typeof settings.defaultModel === "string") {
+      const normalized =
+        settings.defaultModel === "Auto-Routing (Smart)" ? "" : settings.defaultModel.trim();
+      setSetting("DEFAULT_MODEL", normalized);
+    }
+    if (typeof settings.safetyMode === "string" && settings.safetyMode.trim()) {
+      setSetting("SAFETY_MODE", settings.safetyMode.toLowerCase());
+    }
+    if (typeof settings.proactive === "boolean") {
+      setSetting("PROACTIVE_ENABLED", String(settings.proactive));
+    }
+    if (settings.anthropicApiKey?.trim()) {
+      setSetting("ANTHROPIC_API_KEY", settings.anthropicApiKey.trim());
+    }
+    if (settings.openaiApiKey?.trim()) {
+      setSetting("OPENAI_API_KEY", settings.openaiApiKey.trim());
+    }
+    if (settings.geminiApiKey?.trim()) {
+      setSetting("GEMINI_API_KEY", settings.geminiApiKey.trim());
+    }
+    if (settings.deepseekApiKey?.trim()) {
+      setSetting("DEEPSEEK_API_KEY", settings.deepseekApiKey.trim());
+    }
+    if (settings.grokApiKey?.trim()) {
+      setSetting("GROK_API_KEY", settings.grokApiKey.trim());
+    }
     return { success: true };
   } catch (error: unknown) {
     return { success: false, error: getErrorMessage(error) };

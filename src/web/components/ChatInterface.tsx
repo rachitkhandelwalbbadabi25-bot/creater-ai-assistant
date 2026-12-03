@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useSyncExternalStore } fro
 import { Send, User, Bot, Sparkles, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import dayjs from "dayjs";
+import ProactiveBar from "@/components/ProactiveBar";
 
 export interface ChatMessage {
   id: string;
@@ -25,19 +26,61 @@ export default function ChatInterface({
   appName = "Creater",
   messages,
   setMessages,
+  pendingPrompt,
+  onConsumePendingPrompt,
 }: {
   appName?: string;
   messages: ChatMessage[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
+  pendingPrompt?: string | null;
+  onConsumePendingPrompt?: () => void;
 }) {
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const isMounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [statusText, setStatusText] = useState("Thinking...");
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
+  const [sessionId, setSessionId] = useState<string>("default");
   
   const isSubmittingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!pendingPrompt || !pendingPrompt.trim()) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setInput(pendingPrompt);
+      onConsumePendingPrompt?.();
+      setTimeout(() => inputRef.current?.focus(), 50);
+    });
+    return () => {
+      active = false;
+    };
+  }, [pendingPrompt, onConsumePendingPrompt]);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      try {
+        const savedSession = localStorage.getItem("creater_session_id");
+        if (savedSession && savedSession.trim()) {
+          setSessionId(savedSession);
+        } else {
+          const freshSession = `web_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          localStorage.setItem("creater_session_id", freshSession);
+          setSessionId(freshSession);
+        }
+      } catch {
+        /* ignore storage access errors */
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleScroll = () => {
     if (!scrollRef.current) return;
@@ -103,9 +146,13 @@ export default function ChatInterface({
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: input }),
+        body: JSON.stringify({ message: input, sessionId }),
       });
 
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        throw new Error(`Chat API error ${response.status}: ${errBody || response.statusText}`);
+      }
       if (!response.body) throw new Error("No stream in response");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -141,13 +188,23 @@ export default function ChatInterface({
 
   const handleClearHistory = () => {
     if (confirm("Are you sure you want to clear chat history?")) {
+      const nextSession = `web_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      setSessionId(nextSession);
       setMessages([DEFAULT_FALLBACK_MESSAGE]);
       localStorage.removeItem("creater_chat_history");
+      localStorage.setItem("creater_session_id", nextSession);
+      fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset", sessionId: nextSession }),
+      }).catch(() => {
+        /* non-fatal reset notification */
+      });
     }
   };
 
   return (
-    <div className="flex flex-col h-full bg-zinc-950">
+    <div className="flex flex-col h-full bg-zinc-950 min-w-0">
       {/* Header */}
       <header className="px-8 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/50 backdrop-blur-xl sticky top-0 z-10">
         <div className="flex items-center gap-3">
@@ -165,10 +222,13 @@ export default function ChatInterface({
           </button>
           <div className="flex items-center gap-2 px-3 py-1 bg-zinc-900 rounded-full border border-zinc-800">
             <Sparkles size={14} className="text-yellow-500" />
-            <span className="text-xs font-semibold text-zinc-400">GPT-4o Reasoning</span>
+            <span className="text-xs font-semibold text-zinc-400">Cloud + Local AI</span>
           </div>
         </div>
       </header>
+
+      {/* Live Proactive & Self-Evolution Bar */}
+      <ProactiveBar onQuickPrompt={(prompt) => setInput(prompt)} />
 
       {/* Messages */}
       <div 
@@ -224,6 +284,7 @@ export default function ChatInterface({
           <div className="absolute -inset-1 bg-gradient-to-r from-cyan-500 to-purple-600 rounded-2xl blur opacity-25 group-focus-within:opacity-50 transition duration-1000 group-hover:duration-200" />
           <div className="relative flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded-2xl p-2 shadow-2xl">
             <input
+              ref={inputRef}
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}

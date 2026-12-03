@@ -2,6 +2,7 @@
 // src/tools/laptop/system.ts — System info, processes, environment, clipboard
 // ════════════════════════════════════════════════════════════════════════════════
 
+import * as os from "os";
 import { createLogger } from "@utils/logger.js";
 import { formatBytes } from "@utils/helpers.js";
 import { clipboard as osClipboard } from "../../mcp/os/osOps.js";
@@ -18,15 +19,41 @@ export interface SystemSnapshot {
   os: string;
 }
 
+function buildInstantOsSnapshot(): SystemSnapshot {
+  const cpus = os.cpus();
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const usedMem = Math.max(0, totalMem - freeMem);
+  const usagePercent = totalMem > 0 ? Math.round((usedMem / totalMem) * 100) : 0;
+  let totalIdle = 0;
+  let totalTick = 0;
+  for (const cpu of cpus) {
+    totalIdle += cpu.times.idle;
+    totalTick += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq + cpu.times.idle;
+  }
+  const cpuUsage = totalTick > 0 ? Math.max(1, Math.round(((totalTick - totalIdle) / totalTick) * 100)) : 0;
+  const uptimeSec = os.uptime();
+  return {
+    cpu: {
+      model: cpus[0]?.model?.trim() || "CPU",
+      usage: cpuUsage,
+      cores: cpus.length || 1,
+    },
+    ram: {
+      total: formatBytes(totalMem),
+      used: formatBytes(usedMem),
+      usagePercent,
+    },
+    battery: null,
+    disk: [],
+    uptime: `${Math.floor(uptimeSec / 3600)}h ${Math.floor((uptimeSec % 3600) / 60)}m`,
+    os: `${os.type()} ${os.release()}`,
+  };
+}
+
 let cachedStaticSpecs: { cpuModel: string; cores: number; os: string } | null = null;
-let cachedSnapshot: SystemSnapshot = {
-  cpu: { model: "Loading...", usage: 0, cores: 1 },
-  ram: { total: "0 GB", used: "0 GB", usagePercent: 0 },
-  battery: null,
-  disk: [],
-  uptime: "0h 0m",
-  os: "Loading..."
-};
+let hasDetailedSnapshot = false;
+let cachedSnapshot: SystemSnapshot = buildInstantOsSnapshot();
 let isUpdating = false;
 
 async function updateMetricsInBackground() {
@@ -83,6 +110,7 @@ async function updateMetricsInBackground() {
       uptime: `${Math.floor(time.uptime / 3600)}h ${Math.floor((time.uptime % 3600) / 60)}m`,
       os: cachedStaticSpecs.os,
     };
+    hasDetailedSnapshot = true;
   } catch (error) {
     log.error("Failed to update system metrics in background", error);
   } finally {
@@ -92,18 +120,32 @@ async function updateMetricsInBackground() {
 
 let metricsTimer: ReturnType<typeof setInterval> | null = null;
 
-function ensureMetricsLoopStarted(): void {
+let metricsPromise: Promise<void> | null = null;
+
+function ensureMetricsLoopStarted(): Promise<void> | null {
   if (!metricsTimer) {
-    metricsTimer = setInterval(updateMetricsInBackground, 30000);
+    metricsTimer = setInterval(() => {
+      void updateMetricsInBackground();
+    }, 30000);
     if (typeof metricsTimer.unref === "function") {
       metricsTimer.unref();
     }
-    void updateMetricsInBackground();
+    metricsPromise = updateMetricsInBackground();
   }
+  return metricsPromise;
 }
 
 export async function getSystemInfo(): Promise<SystemSnapshot> {
-  ensureMetricsLoopStarted();
+  const initialPromise = ensureMetricsLoopStarted();
+  if (!hasDetailedSnapshot && initialPromise) {
+    await Promise.race([
+      initialPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+    ]);
+  }
+  if (!hasDetailedSnapshot) {
+    cachedSnapshot = buildInstantOsSnapshot();
+  }
   return cachedSnapshot;
 }
 

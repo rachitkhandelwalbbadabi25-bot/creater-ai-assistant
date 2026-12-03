@@ -11,10 +11,12 @@ export async function register() {
         console.warn("[instrumentation] Ollama warmup start failed:", err instanceof Error ? err.message : err);
       });
 
-    // 2. Initialize Database and start Scheduler Engine in Web Server Runtime
+    // 2. Initialize Database, load persisted settings, and start Scheduler Engine in Web Server Runtime
     import("@memory/db.js")
-      .then(({ initDatabase }) => {
+      .then(async ({ initDatabase }) => {
         initDatabase();
+        const { loadPersistedSettings } = await import("@config/settings.js");
+        loadPersistedSettings();
         return import("@proactive/scheduler.js");
       })
       .then(({ startScheduler }) => {

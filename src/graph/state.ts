@@ -22,6 +22,7 @@ export interface GraphState {
   messages: ConversationMessage[];
   currentInput: string;
   channel: "tui" | "telegram" | "web" | "voice";
+  sessionId?: string;
 
   // ── Routing ─────────────────────────────────────────────────────────────────
   intent: string;
@@ -62,12 +63,14 @@ export interface GraphState {
 /** Create a fresh initial state for a new user message */
 export function createInitialState(
   input: string,
-  channel: GraphState["channel"] = "tui"
+  channel: GraphState["channel"] = "tui",
+  sessionId?: string
 ): GraphState {
   return {
     messages: [{ role: "user", content: input, timestamp: Date.now() }],
     currentInput: input,
     channel,
+    sessionId,
     intent: "unknown",
     intentConfidence: 0,
     targetAgent: "",

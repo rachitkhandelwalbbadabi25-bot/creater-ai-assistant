@@ -48,7 +48,16 @@ const PRECOMPILED_REGEX = {
     /\b(click\s+(?:at|on)?\s*\d+|move\s+mouse\s+(?:to)?\s*\d+|type\s+.+)\b/i,
     /\b(?:write|type|paste|put|save|add|insert|draft|compose|create|generate|explain|tell|describe|summarize|likh|likho|daal|dal)\b.*\b(?:in|into|on|to|bin|me|pe|par)\s+(?:the\s+)?(?:notepad\+\+|npp|notepad|word\s*pad|wordpad|ms\s*word|microsoft\s*word|winword|word|vscode|vs\s*code|visual\s*studio\s*code|sticky\s*notes?|obsidian|notion|sublime(?:\s*text)?)\b/i,
     /\b(list|show)\s+(?:all\s+)?mcp\s+servers?\b/i,
-    /\b(message|send\s+message|dm|text)\s+.+\s+(on|in|to)\b/i,
+    /\b(?:check|show|get|display|tell\s+me)\s+(?:my\s+)?(?:(?:laptop|pc|computer|device)(?:'s)?\s+)?(?:system\s+info|system\s+status|system\s+metrics|cpu|ram|memory\s+usage|battery)\b/i,
+    /\b(?:create|make|write|save)\s+(?:a\s+)?(?:folder|directory|file|document)\b/i,
+    /\b(?:read|show|view|cat|inspect|check|list)\s+(?:the\s+)?(?:file|files|folder|directory|dir|contents?\s+of)\b/i,
+    /\b(?:check|list|show)\s+(?:what\s+)?files\s+(?:exist|are)\s+in\b/i,
+    /\b(?:read|write|create|save|show|open|edit|delete)\b.*(?:\.\.[\\/]|(?:^|\s)[\w.-]+[\\/][\w.-]+\.[a-z0-9]{1,6}\b|(?:^|\s)\.env\b)/i,
+    /\b(?:write|create|generate|save)\s+(?:a\s+)?(?:clean\s+)?(?:html|css|js|ts|py|json|md|markdown|txt|text|code)\s+(?:page|file|script|code|document)?\s*(?:in|into|to|at)\s+[\w./\\-]+/i,
+    /\b(?:research|search)\b[\s\S]*\b(?:and\s+(?:save|write|summarize|summarise|give\s+me\s+(?:a\s+)?(?:short\s+)?(?:\d+[-\s]*)?(?:bullet\s+)?summary)|into\s+[\w./\\-]+)\b/i,
+    /\b(message|send\s+(?:a\s+)?message|dm|text)\s+(?:to\s+)?[a-z0-9_]+\b/i,
+    /\b(?:whatsapp|instagram|instragram|insta|linkedin|telegram|twitter)\s+(?:pe|par|me|mein|on)\b[\s\S]*\b(?:message|msg|dm|text|bhej|bhejo|kar|karo|send)\b/i,
+    /\b(?:message|msg|dm|text)\s+(?:bhej|bhejo|bhej\s*de|bhej\s*do|send|kar\s*de|kar\s*do|karo)\b/i,
     /^(?:volume\b|awaz\b|awaaz\b|mute\b|unmute\b|toggle\s*mute|increase\s*(?:the\s*)?volume|decrease\s*(?:the\s*)?volume|lower\s*(?:the\s*)?volume|raise\s*(?:the\s*)?volume|turn\s*(?:up|down)\s*(?:the\s*)?volume)/i,
     /\bopen settings\b/i,
     /\bplay music on youtube\b/i,
@@ -81,9 +90,9 @@ const PRECOMPILED_REGEX = {
     /\bwhat do you think\b/i,
   ],
   screenshot: /screenshot|screenshort|screen\s+shot|capture\s+screen|take\s+screenshot|take\s+a\s+screenshot|ss/i,
-  webNavigationIntent: /\b(youtube|browser|google|search|website|url|music)\b/i,
-  appLaunchIntent: /\b(notepad\+\+|notepad|wordpad|word|calculator|calc|chrome|edge|firefox|vscode|vs\s*code|obsidian|notion|sublime|settings)\b/i,
-  semanticSearchIndicators: /\b(google|search|find information|look up|lookup)\b/i,
+  webNavigationIntent: /\b(youtube|browser|google(?!\s+chrome\b)|search|website|url|music)\b/i,
+  appLaunchIntent: /\b(notepad\+\+|notepad|wordpad|word|calculator|calc|google\s+chrome|chrome|edge|firefox|vscode|vs\s*code|obsidian|notion|sublime|settings)\b/i,
+  semanticSearchIndicators: /\b(google(?!\s+chrome\b)|search|find information|look up|lookup)\b/i,
   openVerbPrefix: /^(open|open up|launch|start|run|go to|take me to|show me|display|bring up|locate|find)\s+/i,
 };
 
@@ -164,6 +173,12 @@ const CONVERSATIONAL_SELF_PATTERNS = [
   /\bwhat should i\b/i,
   /\bhelp me\b/i,
   /\btell me what you\b/i,
+  /\btell me (?:about )?(?:your|yourself)\b/i,
+  /\bwhat (?:are|is) your\b/i,
+  /\bshow (?:me )?your\b/i,
+  /\blist your\b/i,
+  /\bwhat have you learned\b/i,
+  /\bhow (?:do|does) (?:you|your)\b/i,
   /\bwhy is this happening\b/i,
   /\bcan you explain\b/i,
   /\bwhat do you think\b/i,
@@ -171,11 +186,21 @@ const CONVERSATIONAL_SELF_PATTERNS = [
   /\btalk to me\b/i,
 ];
 
-function isExternalTemporalInfoRequest(normalizedInput: string): boolean {
+function isAssistantSelfQuestion(input: string): boolean {
+  const lower = input.toLowerCase().trim();
+  if (CONVERSATIONAL_SELF_PATTERNS.some((pattern) => pattern.test(lower))) {
+    return true;
+  }
+  return /\b(?:your|yourself|about\s+you|creater(?:'s)?|apne|apni|tumhare|tumhari|tere|teri)\s+(?:self[\s-]?evolution|skills?|learned\s+(?:skills?|lessons?)|playbook|capabilities|features|proactive|memory|thinking)\b/i.test(
+    lower
+  );
+}
+
+function isExternalTemporalInfoRequest(normalizedInput: string, rawInput: string = normalizedInput): boolean {
   const inputLower = normalizedInput.toLowerCase();
 
   // 1. Direct conversational self/assistant patterns are NEVER temporal external info requests
-  if (CONVERSATIONAL_SELF_PATTERNS.some((pattern) => pattern.test(inputLower))) {
+  if (isAssistantSelfQuestion(rawInput) || isAssistantSelfQuestion(normalizedInput)) {
     return false;
   }
 
@@ -194,12 +219,16 @@ function isExternalTemporalInfoRequest(normalizedInput: string): boolean {
     /\b(?:latest|recent|current)\s+.*\b(?:news|update|updates|announcement|announcements|release|info|information)\b/i.test(inputLower) ||
     /\bwho\s+is\s+the\s+current\b/i.test(inputLower);
 
-  // 5. Query extraction check for external entities
+  // 5. Query extraction check for external entities — only count strong temporal markers
+  //    ("latest", "today", "live", "current", "recent"), NOT bare conversational filler "now"
+  const hasStrongTemporalWord = /\b(current|latest|today|recent|live|current captain|current score)\b/i.test(rawInput);
   const extraction = extractQuery(normalizedInput);
   const query = extraction?.query ? extraction.query.toLowerCase() : "";
   const hasExternalEntity =
     /\b(nvidia|openai|microsoft|google|apple|tesla|bitcoin|crypto|ai|mcp|market|stocks?)\b/i.test(inputLower) ||
-    (query.length > 2 && !/\b(you|me|i|bro|assistant|we|us|this|that|it)\b/i.test(query));
+    (hasStrongTemporalWord &&
+      query.length > 2 &&
+      !/\b(you|your|yourself|me|my|i|bro|yaar|assistant|creater|we|us|this|that|it)\b/i.test(query));
 
   if (hasLiveDataCategory || hasWorldEventPattern || (hasExternalEntity && query.length > 2)) {
     return true;
@@ -209,11 +238,26 @@ function isExternalTemporalInfoRequest(normalizedInput: string): boolean {
 }
 
 function detectSemanticFactualIntent(normalizedInput: string, rawInput: string = normalizedInput): RuntimeModeClassification | null {
+  // Never hijack assistant self-questions (e.g. "tell me your self evolution skills now") as Google web searches
+  if (
+    isAssistantSelfQuestion(rawInput) &&
+    !PRECOMPILED_REGEX.semanticSearchIndicators.test(normalizedInput)
+  ) {
+    return null;
+  }
+  // Never hijack local device/system diagnostics or workspace file commands as Google web searches
+  if (
+    /\b(?:cpu|ram|memory\s+usage|battery|system\s+info|system\s+status|laptop\s+cpu)\b/i.test(rawInput) ||
+    /\b(?:read|write|create|save|list)\s+(?:the\s+)?(?:file|files|folder|directory)\b/i.test(rawInput) ||
+    /\b(?:and\s+(?:save|write|summarize|summarise|create)|into\s+[\w./\\-]+|then\s+(?:check|list|read))\b/i.test(rawInput)
+  ) {
+    return null;
+  }
   const isTimeSensitive = /\b(current|latest|today|now|recent|live|current captain|current score)\b/i.test(rawInput);
   const extraction = extractQuery(normalizedInput);
 
   if (isTimeSensitive) {
-    if (isExternalTemporalInfoRequest(normalizedInput)) {
+    if (isExternalTemporalInfoRequest(normalizedInput, rawInput)) {
       return {
         mode: "execution",
         normalizedInput,
@@ -258,7 +302,10 @@ function detectExecutionIntent(normalizedInput: string, rawInput: string = norma
   const fastCommand = routeFastCommand(rawInput);
   if (fastCommand) {
     const intent =
-      fastCommand.kind === "open_url" || fastCommand.kind === "browser_home" || fastCommand.kind === "youtube"
+      fastCommand.kind === "open_url" ||
+      fastCommand.kind === "open_urls" ||
+      fastCommand.kind === "browser_home" ||
+      fastCommand.kind === "youtube"
         ? IntentEnum.BROWSER_SEARCH
         : fastCommand.kind === "open_app"
           ? IntentEnum.APP_LAUNCH
@@ -269,6 +316,7 @@ function detectExecutionIntent(normalizedInput: string, rawInput: string = norma
       executionSource = "alias";
     } else if (
       fastCommand.kind === "open_url" ||
+      fastCommand.kind === "open_urls" ||
       fastCommand.kind === "browser_home" ||
       fastCommand.kind === "open_path" ||
       fastCommand.kind === "open_downloads"
@@ -279,7 +327,8 @@ function detectExecutionIntent(normalizedInput: string, rawInput: string = norma
       fastCommand.kind === "reminder" ||
       fastCommand.kind === "social_message" ||
       fastCommand.kind === "browser_act" ||
-      fastCommand.kind === "app_compose"
+      fastCommand.kind === "app_compose" ||
+      fastCommand.kind === "app_save"
     ) {
       executionSource = "system-command";
     }
@@ -303,7 +352,14 @@ function detectExecutionIntent(normalizedInput: string, rawInput: string = norma
     return classification;
   }
 
-  if (!PRECOMPILED_REGEX.executionKeywords.some((pattern) => pattern.test(normalizedInput))) {
+  if (
+    isAssistantSelfQuestion(rawInput) &&
+    !PRECOMPILED_REGEX.semanticSearchIndicators.test(normalizedInput)
+  ) {
+    return null;
+  }
+
+  if (!PRECOMPILED_REGEX.executionKeywords.some((pattern) => pattern.test(normalizedInput) || pattern.test(rawInput))) {
     return null;
   }
 
@@ -313,11 +369,23 @@ function detectExecutionIntent(normalizedInput: string, rawInput: string = norma
     }
   }
 
-  const intent = (PRECOMPILED_REGEX.webNavigationIntent.test(normalizedInput) || /^(search|google|look up|find information)\b/i.test(normalizedInput))
-    ? IntentEnum.BROWSER_SEARCH
-    : PRECOMPILED_REGEX.appLaunchIntent.test(normalizedInput)
-      ? IntentEnum.APP_LAUNCH
-      : IntentEnum.SYSTEM_ACTION;
+  const isCompoundExecution =
+    /\b(?:and\s+(?:save|write|summarize|summarise|create|store|list|check|message|send|dm)|into\s+[\w./\\-]+|to\s+[\w./\\-]+\.[a-z0-9]{1,6}|then\s+(?:check|list|read|save|write|message|send|dm)|summary\b|bullet\b|research\b)\b/i.test(
+      rawInput
+    ) ||
+    /\b(?:read|write|create|save|show|list|check)\b.*(?:\.\.[\\/]|(?:^|\s)[\w.-]+[\\/][\w.-]+\.[a-z0-9]{1,6}\b|(?:^|\s)\.env\b)/i.test(
+      rawInput
+    ) ||
+    /\b(?:cpu|ram|memory\s+usage|system\s+info|system\s+status|system\s+metrics|battery)\b/i.test(rawInput) ||
+    /\b(?:message|dm|send\s+(?:a\s+)?message)\b.*\b(?:on|to|pe|par)\b/i.test(rawInput);
+
+  const intent = isCompoundExecution
+    ? IntentEnum.SYSTEM_ACTION
+    : (PRECOMPILED_REGEX.webNavigationIntent.test(normalizedInput) || /^(search|google|look up|find information)\b/i.test(normalizedInput))
+      ? IntentEnum.BROWSER_SEARCH
+      : PRECOMPILED_REGEX.appLaunchIntent.test(normalizedInput)
+        ? IntentEnum.APP_LAUNCH
+        : IntentEnum.SYSTEM_ACTION;
 
   let executionSource: "alias" | "semantic-search" | "direct-launch" | "system-command" = "system-command";
   if (PRECOMPILED_REGEX.screenshot.test(normalizedInput)) {

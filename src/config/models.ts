@@ -24,12 +24,17 @@ export const AvailableModels: Record<string, ModelDefinition> = {
   
   // Cloud Models
   "claude-3-5-sonnet-20241022": { id: "claude-3-5-sonnet-20241022", provider: "anthropic", type: "reasoning", contextWindow: 200000 },
+  "claude-sonnet-4-20250514": { id: "claude-sonnet-4-20250514", provider: "anthropic", type: "reasoning", contextWindow: 200000 },
   "claude-3-haiku-20240307": { id: "claude-3-haiku-20240307", provider: "anthropic", type: "fast", contextWindow: 200000 },
   "gpt-4o": { id: "gpt-4o", provider: "openai", type: "reasoning", contextWindow: 128000 },
   "gpt-4o-mini": { id: "gpt-4o-mini", provider: "openai", type: "fast", contextWindow: 128000 },
+  "gpt-4.1": { id: "gpt-4.1", provider: "openai", type: "reasoning", contextWindow: 1000000 },
+  "gpt-4.1-mini": { id: "gpt-4.1-mini", provider: "openai", type: "fast", contextWindow: 1000000 },
   "grok-beta": { id: "grok-beta", provider: "grok", type: "reasoning", contextWindow: 128000 },
   "gemini-1.5-pro": { id: "gemini-1.5-pro", provider: "gemini", type: "reasoning", contextWindow: 2000000 },
   "gemini-1.5-flash": { id: "gemini-1.5-flash", provider: "gemini", type: "fast", contextWindow: 1000000 },
+  "gemini-2.0-flash": { id: "gemini-2.0-flash", provider: "gemini", type: "fast", contextWindow: 1000000 },
+  "gemini-2.5-flash": { id: "gemini-2.5-flash", provider: "gemini", type: "fast", contextWindow: 1000000 },
   "deepseek-chat": { id: "deepseek-chat", provider: "deepseek", type: "reasoning", contextWindow: 64000 },
   "deepseek-coder": { id: "deepseek-coder", provider: "deepseek", type: "coder", contextWindow: 64000 },
 };
@@ -175,6 +180,8 @@ export const ModelRoutes: Record<string, ModelName> = {
 };
 
 // ─── Default Generation Parameters ───────────────────────────────────────────────
+export type StructuredOutputFormat = "json" | Record<string, unknown>;
+
 export interface GenerationOptions {
   temperature: number;
   top_p: number;
@@ -183,6 +190,7 @@ export interface GenerationOptions {
   repeat_penalty: number;
   stop?: string[];
   num_ctx?: number;      // Context window size (Ollama-specific, optional)
+  num_thread?: number;   // Physical CPU threads (Ollama-specific, optional)
 }
 
 /**
@@ -192,8 +200,8 @@ export interface GenerationOptions {
 export const GenerationPresets = {
   /** Creative, conversational responses */
   conversational: {
-    temperature: 0.8,
-    top_p: 0.9,
+    temperature: 0.45,
+    top_p: 0.85,
     top_k: 40,
     num_predict: 1024,
     repeat_penalty: 1.1,
@@ -239,12 +247,37 @@ export const GenerationPresets = {
 
 export type PresetKey = keyof typeof GenerationPresets;
 
+const TASK_ROUTE_KINDS: Record<string, ModelKey> = {
+  intent_classification: "FAST",
+  emotion_detection: "FAST",
+  simple_qa: "FAST",
+  chitchat: "FAST",
+  conversation: "FAST",
+  routing: "FAST",
+  task_planning: "PRIMARY",
+  project_analysis: "PRIMARY",
+  deep_reasoning: "PRIMARY",
+  memory_synthesis: "PRIMARY",
+  skill_generation: "PRIMARY",
+  morning_briefing: "PRIMARY",
+  code_generation: "CODER",
+  code_review: "CODER",
+  code_debug: "CODER",
+  code_explanation: "CODER",
+  git_operations: "CODER",
+  embedding: "EMBED",
+};
+
 /**
- * Returns the best model ID for a given task type.
- * Falls back to PRIMARY if task type is not mapped.
+ * Returns the best model ID for a given task type dynamically at call time,
+ * respecting runtime changes to LLM_PROVIDER, DEFAULT_MODEL, and cloud API keys.
  */
 export function getModelForTask(taskType: string): string {
-  return ModelRoutes[taskType] ?? Models.PRIMARY;
+  if (env.DEFAULT_MODEL && env.DEFAULT_MODEL.trim()) {
+    return env.DEFAULT_MODEL.trim();
+  }
+  const key = TASK_ROUTE_KINDS[taskType] ?? "PRIMARY";
+  return Models[key];
 }
 
 /**

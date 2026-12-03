@@ -22,8 +22,8 @@ export async function taskAgentNode(state: GraphState): Promise<GraphState> {
   log.info(`TaskAgent handling intent: ${state.intent}`);
 
   const isConversational = state.intent === "chitchat" || state.intent === "conversation";
-  const historyLimit = isConversational ? 2 : state.memoryRetrieved ? 4 : 2;
-  const history = getChannelChatHistory(state.channel, historyLimit);
+  const historyLimit = isConversational ? 6 : state.memoryRetrieved ? 6 : 4;
+  const history = getChannelChatHistory(state.channel, historyLimit, state.sessionId);
 
   // For conversational intents, instruct brevity
   const brevityHint = isConversational
@@ -66,9 +66,14 @@ export async function taskAgentNode(state: GraphState): Promise<GraphState> {
 
   // Persist to memory
   addMessage("user", state.currentInput, state.channel, {
-    emotion: state.mood, intent: state.intent,
+    emotion: state.mood,
+    intent: state.intent,
+    sessionId: state.sessionId,
   });
-  addMessage("assistant", response, state.channel);
+  addMessage("assistant", response, state.channel, {
+    intent: state.intent,
+    sessionId: state.sessionId,
+  });
 
   // ── Long-term persistence (Vector RAG) ──────────────────────────────────────
   // We save the interaction if it's meaningful
@@ -82,8 +87,8 @@ export async function taskAgentNode(state: GraphState): Promise<GraphState> {
     });
   }
 
-  // After handling the task, hand off to executionAgent
-  state.targetAgent = "executionAgent";
+  // Only hand off to executionAgent when an explicit multi-step plan was attached by plannerAgent
+  state.targetAgent = state.plan && state.plan.length > 0 ? "executionAgent" : "";
   log.info('[TASK_AGENT_RETURN]');
   return { ...state, response, currentStep: "done" };
 }

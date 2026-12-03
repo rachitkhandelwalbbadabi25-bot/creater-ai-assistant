@@ -6,10 +6,12 @@ import { FactCategory } from "../memory/longTerm.js";
 import { parseMemoryStoreInput, isMemoryListInput, parseMemoryQueryInput } from "../memory/memoryParser.js";
 import { normalizeYouTubeSearchQuery } from "../orchestration/universalPlan.js";
 import type { YouTubeMediaSubtype } from "../tools/laptop/youtubeIntelligence.js";
+import { tryDeterministicDagPlan } from "../workflow/dagPlanner.js";
 
 export type FastCommand =
   | { kind: "open_app"; raw: string; app: string }
   | { kind: "open_url"; raw: string; url: string }
+  | { kind: "open_urls"; raw: string; urls: string[] }
   | { kind: "open_path"; raw: string; path: string }
   | { kind: "open_downloads"; raw: string; path: string }
   | { kind: "close_app"; raw: string; app: string }
@@ -17,7 +19,7 @@ export type FastCommand =
   | {
       kind: "youtube";
       raw: string;
-      action: "play" | "search" | "comment";
+      action: "play" | "search" | "comment" | "home" | "pause" | "close_tab";
       query?: string;
       selection?: "first";
       comment?: string;
@@ -25,6 +27,7 @@ export type FastCommand =
       subscribe?: boolean;
       commentOnly?: boolean;
     }
+  | { kind: "app_save"; raw: string; app?: string; fileName: string }
   | { kind: "reminder"; raw: string; action: "create" | "list" | "cancel" | "query"; title?: string; timeInput?: string; query?: string; queryType?: "latest" | "all" }
   | { kind: "volume"; raw: string; direction: "up" | "down" | "mute" | "unmute" | "set"; value?: number }
   | { kind: "screenshot"; raw: string }
@@ -38,12 +41,35 @@ export type FastCommand =
   | { kind: "social_message"; raw: string; platform: string; recipient: string; message: string }
   | { kind: "browser_act"; raw: string; goal: string; targetUrl?: string }
   | {
+      kind: "browser_tab_control";
+      raw: string;
+      operation:
+        | "home"
+        | "close_tab"
+        | "back"
+        | "forward"
+        | "refresh"
+        | "pause"
+        | "next_tab"
+        | "prev_tab"
+        | "scroll_down"
+        | "scroll_up";
+      siteName?: string;
+      homeUrl?: string;
+    }
+  | { kind: "system_info"; raw: string }
+  | { kind: "git_status"; raw: string; repoPath?: string }
+  | { kind: "list_files"; raw: string; path?: string }
+  | { kind: "multi_dag"; raw: string }
+  | {
     kind: "app_compose";
     raw: string;
     app: string;
     mode: "generate" | "literal" | "from_history";
     prompt?: string;
     text?: string;
+    saveAs?: string;
+    autoSave?: boolean;
   };
 
 export function normalizeCommandInput(input: string): string {
@@ -89,10 +115,281 @@ const DETERMINISTIC_COMMAND_MAP: Record<string, FastCommand> = {
   ss: { kind: "screenshot", raw: "ss" },
 };
 
+const KNOWN_SITE_URLS: Record<string, string> = {
+  youtube: "https://www.youtube.com",
+  instagram: "https://www.instagram.com",
+  insta: "https://www.instagram.com",
+  linkedin: "https://www.linkedin.com",
+  github: "https://www.github.com",
+  google: "https://www.google.com",
+  reddit: "https://www.reddit.com",
+  twitter: "https://x.com",
+  x: "https://x.com",
+  amazon: "https://www.amazon.in",
+  flipkart: "https://www.flipkart.com",
+  whatsapp: "https://web.whatsapp.com",
+  facebook: "https://www.facebook.com",
+  wikipedia: "https://www.wikipedia.org",
+  gmail: "https://mail.google.com",
+  notion: "https://www.notion.so",
+  internshala: "https://internshala.com",
+  netflix: "https://www.netflix.com",
+  spotify: "https://open.spotify.com",
+  chatgpt: "https://chatgpt.com",
+  claude: "https://claude.ai",
+};
+
+const KNOWN_SITE_DISPLAY: Record<string, string> = {
+  youtube: "YouTube",
+  instagram: "Instagram",
+  insta: "Instagram",
+  linkedin: "LinkedIn",
+  github: "GitHub",
+  google: "Google",
+  reddit: "Reddit",
+  twitter: "X",
+  x: "X",
+  amazon: "Amazon",
+  flipkart: "Flipkart",
+  whatsapp: "WhatsApp",
+  facebook: "Facebook",
+  wikipedia: "Wikipedia",
+  gmail: "Gmail",
+  notion: "Notion",
+  internshala: "Internshala",
+  netflix: "Netflix",
+  spotify: "Spotify",
+  chatgpt: "ChatGPT",
+  claude: "Claude",
+};
+
+/**
+ * Universal Tab & Navigation Controller for ANY website already open in Chrome.
+ * Handles Hinglish & English commands like:
+ *   - "mera instagram khula hai reel band karke home page pe aja"
+ *   - "youtube video band karke home page pe aja"
+ *   - "linkedin tab close kar de", "ye tab band kar de"
+ *   - "is page ko refresh kar de", "back ja", "next tab pe ja", "scroll down"
+ */
+export function parseUniversalBrowserTabControl(
+  input: string
+): Extract<FastCommand, { kind: "browser_tab_control" }> | null {
+  const raw = input.trim().replace(/[.!?]+$/g, "").trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+
+  // Never intercept explicit new-action prompts (search / fill form / message / play specific title)
+  if (
+    /\b(?:fill\s+(?:the\s+)?form|form\s+bhar|search\s+for|send\s+(?:a\s+)?message|dm\s+to)\b/i.test(lower)
+  ) {
+    return null;
+  }
+
+  // Detect any known site or explicit domain mentioned in the prompt
+  let siteKey: string | undefined;
+  let siteName: string | undefined;
+  let homeUrl: string | undefined;
+
+  for (const key of Object.keys(KNOWN_SITE_URLS)) {
+    if (key === "x") {
+      if (/\bx\.com\b/i.test(lower)) {
+        siteKey = "x";
+        siteName = "X";
+        homeUrl = KNOWN_SITE_URLS.x;
+        break;
+      }
+      continue;
+    }
+    if (new RegExp(`\\b${key}\\b`, "i").test(lower)) {
+      siteKey = key;
+      siteName = KNOWN_SITE_DISPLAY[key] || key;
+      homeUrl = KNOWN_SITE_URLS[key];
+      break;
+    }
+  }
+
+  if (!homeUrl) {
+    const domMatch = /\b([a-z0-9-]+\.(?:com|org|in|io|ai|dev|net|so|co))\b/i.exec(lower);
+    if (domMatch && domMatch[1]) {
+      siteKey = domMatch[1];
+      siteName = domMatch[1].split(".")[0];
+      homeUrl = `https://${domMatch[1]}`;
+    }
+  }
+
+  const hasBrowserContext =
+    Boolean(siteKey) ||
+    /\b(?:tab|page|browser|chrome|website|site|video|reel|reels|post|feed|screen)\b/i.test(lower);
+
+  // 1. Go to site's Home Page (stops current video/reel/post in the SAME tab and navigates to homepage)
+  const wantsHome =
+    /\b(?:home\s*page|homepage|home\s+(?:pe|par|screen|feed)|back\s+to\s+(?:[a-z]+\s+)?home|main\s+page)\b/i.test(
+      lower
+    );
+  if (wantsHome && hasBrowserContext) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "home",
+      ...(siteName ? { siteName } : {}),
+      ...(homeUrl ? { homeUrl } : {}),
+    };
+  }
+
+  // 2. Refresh / Reload current or named site tab
+  if (
+    /\b(?:refresh|reload)\b/i.test(lower) &&
+    hasBrowserContext &&
+    !/\b(token|memory|cache|app|server)\b/i.test(lower)
+  ) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "refresh",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+
+  // 3. Browser Back / Forward
+  if (
+    /\b(?:go\s+back|browser\s+back|page\s+back|peeche\s+ja|piche\s+ja|wapas\s+ja|back\s+ja|previous\s+page)\b/i.test(
+      lower
+    ) &&
+    (hasBrowserContext || raw.split(/\s+/).length <= 6)
+  ) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "back",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+  if (
+    /\b(?:go\s+forward|browser\s+forward|next\s+page|aage\s+ja|forward\s+ja)\b/i.test(lower) &&
+    (hasBrowserContext || raw.split(/\s+/).length <= 6)
+  ) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "forward",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+
+  // 4. Switch Tabs (Next / Previous tab)
+  if (/\b(?:next\s+tab|agla\s+tab|agle\s+tab|switch\s+tab)\b/i.test(lower)) {
+    return { kind: "browser_tab_control", raw: input, operation: "next_tab" };
+  }
+  if (/\b(?:prev(?:ious)?\s+tab|pichla\s+tab|pichle\s+tab|peeche\s+wala\s+tab)\b/i.test(lower)) {
+    return { kind: "browser_tab_control", raw: input, operation: "prev_tab" };
+  }
+
+  // 5. Scroll Down / Up on active browser tab
+  if (/\b(?:scroll\s+down|niche\s+scroll|neeche\s+scroll|scroll\s+niche|scroll\s+neeche)\b/i.test(lower)) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "scroll_down",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+  if (/\b(?:scroll\s+up|upar\s+scroll|oopar\s+scroll|scroll\s+upar|scroll\s+oopar)\b/i.test(lower)) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "scroll_up",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+
+  // 6. Pause / Resume media on ANY site (YouTube, Instagram Reel, Netflix, Spotify, etc.)
+  const wantsPlaySpecific = /\b(play|chala|chalao)\s+[a-z0-9]/i.test(lower);
+  if (
+    /\b(?:pause|rok\s*de|rok\s*do|stop\s+playing)\b/i.test(lower) &&
+    !wantsPlaySpecific &&
+    hasBrowserContext
+  ) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "pause",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+
+  // 7. Close Tab (current tab or named site tab — never whole Chrome unless explicitly "close chrome" / "chrome band kar")
+  const wantsCloseTab =
+    /\b(?:close\s+(?:this\s+|current\s+|the\s+)?(?:[a-z]+\s+)?tab|tab\s+(?:band|bande|close)\s*(?:kar|karo|de|do)?|(?:ye|yeh|current|is)\s+tab\s+(?:band|bande|close)|band\s*kar|bande\s*kar|close\s+(?:this\s+|the\s+)?(?:video|reel|page))\b/i.test(
+      lower
+    ) ||
+    (Boolean(siteKey) && /\b(?:close|band|bande)\b/i.test(lower));
+  const isClosingApp =
+    /\b(?:close|band\s*kar|bande\s*kar|quit|exit)\s+(?:google\s+)?(?:chrome|edge|brave|firefox|notepad|vscode|calculator|browser|app)\b/i.test(
+      lower
+    ) ||
+    /\b(?:google\s+)?(?:chrome|edge|brave|firefox|notepad|vscode|calculator|browser|app)\s+(?:ko\s+)?(?:band|bande|close|quit|exit)\b/i.test(
+      lower
+    );
+  if (wantsCloseTab && !isClosingApp && hasBrowserContext && !/\b(play|search|open|comment)\b/i.test(lower)) {
+    return {
+      kind: "browser_tab_control",
+      raw: input,
+      operation: "close_tab",
+      ...(siteName ? { siteName } : {}),
+    };
+  }
+
+  return null;
+}
+
+function parseMultiSiteOpenCommand(input: string): Extract<FastCommand, { kind: "open_urls" }> | null {
+  const cleaned = input.trim().replace(/[.!?]+$/g, "").trim();
+  const match = cleaned.match(
+    /^(?:(?:ok|okay|now|abhi|ab|please|can\s+you|could\s+you)\s+)*(?:open|launch|go\s+to)\s+(.+?)(?:\s+in\s+separate\s+tabs?(?:\s+at\s+the\s+same\s+time)?|\s+at\s+the\s+same\s+time)?$/i
+  );
+  if (!match || !match[1]) return null;
+  const body = match[1].trim();
+  if (!/\s+(?:and|aur|,)\s+/i.test(body)) return null;
+
+  const parts = body
+    .split(/\s*(?:,|and|aur)\s*/i)
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length < 2) return null;
+
+  const urls: string[] = [];
+  for (const p of parts) {
+    if (KNOWN_SITE_URLS[p]) {
+      urls.push(KNOWN_SITE_URLS[p]!);
+    } else if (/^[a-z0-9-]+\.(?:com|org|io|net|in|ai|dev)$/i.test(p)) {
+      urls.push(`https://${p}`);
+    } else {
+      return null;
+    }
+  }
+  return urls.length >= 2 ? { kind: "open_urls", raw: input, urls } : null;
+}
+
+function parseAppSaveCommand(input: string): Extract<FastCommand, { kind: "app_save" }> | null {
+  const cleaned = input.trim().replace(/[.!?]+$/g, "").trim();
+  const match = cleaned.match(
+    /^(?:(?:ok|okay|now|abhi|ab|then|please|can\s+you)\s+)*save\s+(?:this|the|my|current)?\s*(?:(notepad|wordpad|word|vscode)\s+)?(?:file|document|doc|note|it)?\s*(?:as|with\s+name|named)\s+["'“]?(.+?)["'”]?$/i
+  );
+  if (match && match[2]?.trim()) {
+    return {
+      kind: "app_save",
+      raw: input,
+      ...(match[1] ? { app: match[1].toLowerCase() } : {}),
+      fileName: match[2].trim(),
+    };
+  }
+  return null;
+}
+
 export function parseYouTubeCommand(
   input: string
 ): {
-  action: "play" | "search" | "comment";
+  action: "play" | "search" | "comment" | "home" | "pause" | "close_tab";
   query?: string;
   selection?: "first";
   comment?: string;
@@ -100,25 +397,69 @@ export function parseYouTubeCommand(
   subscribe?: boolean;
   commentOnly?: boolean;
 } | null {
-  const raw = input.trim();
+  const raw = input.trim().replace(/[.!?]+$/g, "").trim();
   if (!raw) return null;
 
   // Ignore direct URLs
   if (/^(https?:\/\/|www\.)[^\s]+/i.test(raw)) return null;
 
+  // Do not hijack multi-site open commands (e.g. "Open Instagram and YouTube")
+  if (parseMultiSiteOpenCommand(raw)) return null;
+
+  // Never hijack code/file creation or file reading prompts (e.g. "write a python script in foo.py that prints the first 10...")
+  if (
+    /\b(?:write|create|save|read|edit|generate|make)\b/i.test(raw) &&
+    (/\b(?:script|code|file|folder|directory|json|python|javascript|typescript|html|css|markdown)\b/i.test(raw) ||
+      /[a-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|txt|sh|sql|yml|yaml)\b/i.test(raw))
+  ) {
+    return null;
+  }
+
   const isExplicitYouTube = /\byoutube\b/i.test(raw);
-  const isVideoKeyword = /\b(video|videos|result|results)\b/i.test(raw);
+  const isVideoKeyword = /\b(video|videos|result|results|song|songs|gaana|gana|music|track)\b/i.test(raw);
   const isLivestreamKeyword = /\b(livestream|live\s*stream|livestreaming|live\s*streaming|stream|broadcast|replay)\b/i.test(raw);
   const isPlayAction = /\b(play|chala|chalao)\b/i.test(raw);
   const isSearchAction = /\b(search|find|show\s+me)\b/i.test(raw);
   const isCommentAction = /\b(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment)\b/i.test(raw);
   const isSelectionPhrase = /\b(first|top|pehli|pehla|sabse\s+pehli|sabse\s+pehla)\b/i.test(raw);
 
+  // ── Direct Control / Navigation Intents on Existing YouTube Tab (NEVER search-and-play these!) ──
+  const wantsHomePage =
+    /\b(?:home\s*page|homepage|home\s+(?:pe|par|screen|feed)|back\s+to\s+(?:youtube\s+)?home|youtube\s+home|main\s+page)\b/i.test(
+      raw
+    );
+  const wantsStopOrClose =
+    /\b(?:band\s*kar|bande\s*kar|band\s*karke|bande\s*karke|close|stop|rok|hata|exit)\b/i.test(raw);
+  const wantsPause = /\b(?:pause|rok\s*de|rok\s*do|stop\s+playing)\b/i.test(raw);
+
+  if (isExplicitYouTube || isVideoKeyword) {
+    if (wantsHomePage && isExplicitYouTube) {
+      return { action: "home" };
+    }
+    if (wantsHomePage && wantsStopOrClose && isVideoKeyword) {
+      return { action: "home" };
+    }
+    if (wantsPause && !isPlayAction && !isSearchAction) {
+      return { action: "pause" };
+    }
+    if (wantsStopOrClose && !wantsHomePage && !isPlayAction && !isSearchAction && !isCommentAction) {
+      return { action: "close_tab" };
+    }
+  }
+
+  // Anti-hallucination guard: never treat a long conversational Hinglish/English sentence
+  // mentioning YouTube without a real play/search/open/comment verb as a YouTube video query!
+  const hasExplicitWatchOrOpen =
+    /\b(play|chala|chalao|watch|dekh|dekho|search|find|show\s+me|open|khol|kholo|comment|subscribe|like)\b/i.test(raw);
+  if (!hasExplicitWatchOrOpen && raw.split(/\s+/).length > 6) {
+    return null;
+  }
+
   if (
     !isExplicitYouTube &&
     !isLivestreamKeyword &&
     !(isVideoKeyword && (isPlayAction || isSearchAction || isCommentAction || /\b(ki|ka)\b/i.test(raw))) &&
-    !isSelectionPhrase
+    !(isSelectionPhrase && (isPlayAction || isVideoKeyword || isLivestreamKeyword))
   ) {
     return null;
   }
@@ -209,9 +550,12 @@ export function parseYouTubeCommand(
     const isThisVideoRef = /\bthis\s+video\b/i.test(raw);
     let targetQuery: string | undefined;
     if (!isThisVideoRef) {
-      const targetPart = raw
-        .replace(/^(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment)\s+(?:on|in|under|to)\s+/i, "")
+      let targetPart = raw
+        .replace(/^(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment)\s*/i, "")
+        .replace(/["'“][^"'”]+["'”]/g, " ")
+        .replace(/^(?:on|in|under|to)\s+/i, "")
         .replace(/\bthat\s+[\s\S]+$/i, "")
+        .replace(/\b(?:on\s+youtube\s+)?for\s+/i, "")
         .trim();
       const cleanedTarget = normalizeYouTubeSearchQuery(targetPart, mediaSubtype);
       if (cleanedTarget && !/^(?:this|that|the|video)$/i.test(cleanedTarget)) {
@@ -247,32 +591,39 @@ export function parseYouTubeCommand(
   // 1. Remove leading YouTube prefix and conjunctions
   query = query.replace(/^(?:youtube\s+(?:pe|par|search\s+for|search)?|open\s+youtube(?:\s+(?:and|to)\s+(?:play|search))?)\s*/i, "");
 
-  // 2. Remove leading action verbs
-  query = query.replace(/^(?:and\s+)?(?:search|find|show\s+me|play|open|run)\s+/i, "");
+  // 2. Remove leading action verbs & search prepositions
+  query = query.replace(/^(?:and\s+)?(?:search(?:\s+for)?|find|show\s+me|play|open|run)\s+/i, "");
 
   // 3. Remove selection phrases describing WHICH result to pick
   // e.g. "the first video which you see", "first video you see", "the first video that you see", "first video", "first result", "top video", "pehli video", "sabse pehli video"
   query = query.replace(/\b(?:the\s+)?(?:first|top|pehli|pehla|sabse\s+pehli|sabse\s+pehla)\s*(?:video|videos|result|results|one)?(?:\s+(?:which|that)?\s*you\s+see)?\b/gi, " ");
 
-  // 4. Remove YouTube transport/location phrases
-  // e.g. "on youtube of", "on youtube pe", "on youtube", "in youtube", "pe youtube", "par youtube"
+  // 4. Remove YouTube transport/location phrases (including trailing "youtube pe/par")
   query = query.replace(/\b(?:on|in|pe|par)\s+youtube(?:\s+(?:of|pe|par))?\b/gi, " ");
+  query = query.replace(/\byoutube\s+(?:pe|par)\b/gi, " ");
   query = query.replace(/^youtube\s+/i, "");
 
   // 5. Remove trailing Hinglish / English action suffixes, connectors, trailing filler words and leftover video terms
-  query = query
-    .replace(/\s+(?:ki|ka|ko)?\s*(?:video|videos|result|results)?\s*(?:chala|chalao|play\s*kar|play\s*karo|play|dikha)?$/i, "")
-    .replace(/\s+(?:ki|ka|ko)$/i, "")
-    .replace(/\s+(?:chala|chalao|play\s*kar|play\s*karo)$/i, "")
-    .replace(/\s+(?:video|videos)$/i, "")
-    .replace(/\s+(?:now|abhi|ab|bhai|bro|yaar|please)$/i, "")
-    .replace(/^\s*of\s+/i, "")
-    .replace(/\s+of\s*$/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  if (/^(?:a|an|the)\s+videos?$/i.test(query.trim())) {
+    query = "video";
+  } else {
+    query = query
+      .replace(/\s+(?:ki|ka|ko)?\s*(?:video|videos|result|results)?\s*(?:chala|chalao|play\s*kar|play\s*karo|play|dikha)?$/i, "")
+      .replace(/\s+(?:ki|ka|ko)$/i, "")
+      .replace(/\s+(?:chala|chalao|play\s*kar|play\s*karo)$/i, "")
+      .replace(/\s+(?:video|videos)$/i, "")
+      .replace(/\s+(?:for\s+me|now|abhi|ab|bhai|bro|yaar|please)$/i, "")
+      .replace(/^\s*(?:of|for)\s+/i, "")
+      .replace(/\s+(?:of|for)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  // Strip leading indefinite article when followed by song/video descriptors (e.g. "a romantic song" -> "romantic song")
+  query = query.replace(/^(?:a|an)\s+(?=(?:romantic|sad|happy|lofi|hindi|punjabi|latest|new|old|video|song|gaana)\b)/i, "").trim();
 
   // Clean any residual leading verb or connectors
-  query = query.replace(/^(?:and\s+)?(?:play|search|find|show\s+me|of)\s+/i, "").trim();
+  query = query.replace(/^(?:and\s+)?(?:play|search|find|show\s+me|of|for)\s+/i, "").trim();
 
   // For livestream / replay intents, normalize the search query cleanly
   if (query && (mediaSubtype === "currently_live" || mediaSubtype === "latest_livestream" || mediaSubtype === "livestream_replay")) {
@@ -658,8 +1009,36 @@ function classifyWritePayload(
  * and write it directly into Notepad (or another desktop editor).
  */
 export function parseAppComposeCommand(input: string): Extract<FastCommand, { kind: "app_compose" }> | null {
-  const rawTrimmed = input.trim();
+  let rawTrimmed = input.trim();
   if (!rawTrimmed) return null;
+
+  // Extract trailing save instructions (e.g. "and save it as hello world", "and you have to save it also")
+  let saveAs: string | undefined;
+  let autoSave = false;
+  const saveAsTail = rawTrimmed.match(
+    /\s+(?:and(?:\s+then)?|aur|then|,)\s+(?:(?:you\s+have\s+to|please|also|then)\s+)*save(?:\s+(?:it|this|that|the\s+file|the\s+document|file))?\s+(?:as|named|with\s+name)\s+["'“]?(.+?)["'”]?(?:\s+(?:also|too|please|now|bro|yaar))*[.!?]*$/i
+  );
+  if (saveAsTail && saveAsTail[1]?.trim()) {
+    saveAs = saveAsTail[1].trim();
+    autoSave = true;
+    rawTrimmed = rawTrimmed.slice(0, saveAsTail.index).trim();
+  } else {
+    const saveOnlyTail = rawTrimmed.match(
+      /\s+(?:and(?:\s+then)?|aur|then|,)\s+(?:(?:you\s+have\s+to|you\s+also\s+have\s+to|please|also|then)\s+)*save(?:\s+(?:it|this|that|the\s+file|the\s+document|file))?(?:\s+(?:also|too|please|now|bro|yaar))*[.!?]*$/i
+    );
+    if (saveOnlyTail) {
+      autoSave = true;
+      rawTrimmed = rawTrimmed.slice(0, saveOnlyTail.index).trim();
+    }
+  }
+
+  const attachSave = (
+    cmd: Extract<FastCommand, { kind: "app_compose" }>
+  ): Extract<FastCommand, { kind: "app_compose" }> => ({
+    ...cmd,
+    ...(saveAs ? { saveAs } : {}),
+    ...(autoSave ? { autoSave: true } : {}),
+  });
 
   // Match explicit desktop writing/editor apps; require ms/microsoft/winword or prep+word to avoid English idioms like "in a word"
   const explicitApps =
@@ -668,11 +1047,12 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
   const prepPattern = "(?:in|into|on|to|inside|bin|me|pe|par)";
   const writeVerbPattern =
     "(?:write|type|paste|put|save|add|insert|note\\s+down|jot\\s+down|daal\\s*do|daal\\s*de|dal\\s*do|dal\\s*de|likh\\s*do|likh\\s*de|likh\\s*dena|likhwa\\s*do|likhwa\\s*de|likh|likho|type\\s*karo|type\\s*kar|type\\s*karde|type\\s*kar\\s*do|paste\\s*karo|paste\\s*kar|paste\\s*karde|paste\\s*kar\\s*do|save\\s*karo|save\\s*kar|save\\s*karde|save\\s*kar\\s*do)";
-  const fillerSuffix = "(?:\\s+(?:now|please|bro|yaar|abhi|ab))*\\s*[.!?]*";
+  const fillerSuffix = "(?:\\s+(?:now|please|bro|yaar|abhi|ab|also|too))*\\s*[.!?]*";
+  const leadFiller = "(?:(?:ok|okay|like|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\\s+you|could\\s+you|you\\s+have\\s+to|you\\s+have)\\s+)*";
 
   // 1. App-first compound: "open notepad and write/tell me ...", "open vscode and write a ts script"
   const appFirstRegex = new RegExp(
-    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\\s+you|could\\s+you)\\s+)*(?:open|launch|start)\\s+(?:the\\s+)?(${prepWithWord})\\s+(?:and|aur|&|to)\\s+(.+)${fillerSuffix}$`,
+    `^${leadFiller}(?:open|launch|start)\\s+(?:the\\s+)?(${prepWithWord})\\s+(?:and|aur|&|to)\\s+(.+)${fillerSuffix}$`,
     "i"
   );
   const appFirstMatch = rawTrimmed.match(appFirstRegex);
@@ -685,15 +1065,15 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
     if (stripWriteLead && stripWriteLead[1]) {
       const inner = stripWriteLead[1].trim();
       const classified = classifyWritePayload(inner, false);
-      return { kind: "app_compose", raw: input, app, ...classified };
+      return attachSave({ kind: "app_compose", raw: input, app, ...classified });
     }
     const classified = classifyWritePayload(rest, true);
-    return { kind: "app_compose", raw: input, app, ...classified };
+    return attachSave({ kind: "app_compose", raw: input, app, ...classified });
   }
 
   // 2. Content-first compound: "tell me what things you can do and write it in notepad"
   const contentAndWriteRegex = new RegExp(
-    `^(.+?)\\s+(?:and(?:\\s+then)?|aur|phir|fir|&|,)\\s+(?:also\\s+|directly\\s+|sidhe\\s+|then\\s+)?${writeVerbPattern}\\s+(?:down\\s+)?(?:(?:it|this|that|everything|all(?:\\s+of\\s+(?:it|that|this))?|isey|ise|isko|yeh|ye|answer|response|result)\\s+)?(?:now\\s+|please\\s+|bro\\s+|yaar\\s+|directly\\s+|sidhe\\s+)*${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`,
+    `^(.+?)\\s+(?:and(?:\\s+then)?|aur|phir|fir|&|,)\\s+(?:(?:it|you)\\s+)?(?:also\\s+|directly\\s+|sidhe\\s+|then\\s+)?${writeVerbPattern}\\s+(?:down\\s+)?(?:(?:it|this|that|everything|all(?:\\s+of\\s+(?:it|that|this))?|isey|ise|isko|yeh|ye|answer|response|result)\\s+)?(?:now\\s+|please\\s+|bro\\s+|yaar\\s+|directly\\s+|sidhe\\s+)*${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`,
     "i"
   );
   const cwMatch = rawTrimmed.match(contentAndWriteRegex);
@@ -701,7 +1081,7 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
     const app = normalizeWriteTargetApp(cwMatch[2]);
     const prompt = cleanGenerationPrompt(cwMatch[1]);
     if (prompt && !/^(?:open|launch|start)\s+/i.test(prompt)) {
-      return { kind: "app_compose", raw: input, app, mode: "generate", prompt };
+      return attachSave({ kind: "app_compose", raw: input, app, mode: "generate", prompt });
     }
   }
 
@@ -715,13 +1095,13 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
     const app = normalizeWriteTargetApp(hcMatch[2]);
     const prompt = cleanGenerationPrompt(hcMatch[1]);
     if (prompt && !/^(?:open|launch|start)\s+/i.test(prompt)) {
-      return { kind: "app_compose", raw: input, app, mode: "generate", prompt };
+      return attachSave({ kind: "app_compose", raw: input, app, mode: "generate", prompt });
     }
   }
 
-  // 4. Direct write/explain into app: "write an essay in word", "draft a cover letter in notepad", "explain AI in notepad"
+  // 4. Direct write/explain into app: "write an essay in word", "ok write html code ... in notepad", "explain AI in notepad"
   const directWriteRegex = new RegExp(
-    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\\s+you|could\\s+you)\\s+)*(?:${writeVerbPattern}|tell\\s+me|explain|describe|summarize|list|generate|create|draft|compose|prepare|make|brainstorm|suggest|batao|samjhao)\\s+(?:down\\s+)?(.+?)\\s+${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`,
+    `^${leadFiller}(?:${writeVerbPattern}|tell\\s+me|explain|describe|summarize|list|generate|create|draft|compose|prepare|make|brainstorm|suggest|batao|samjhao)\\s+(?:down\\s+)?(.+?)\\s+${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`,
     "i"
   );
   const dwMatch = rawTrimmed.match(directWriteRegex);
@@ -729,42 +1109,51 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
     const app = normalizeWriteTargetApp(dwMatch[2]);
     const rawClause = dwMatch[0].trim();
     const startsWithGenVerb =
-      /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:tell\s+me|explain|describe|summarize|list|generate|create|draft|compose|prepare|make|brainstorm|suggest|batao|samjhao)\b/i.test(
-        rawClause
-      );
+      new RegExp(
+        `^${leadFiller}(?:tell\\s+me|explain|describe|summarize|list|generate|create|draft|compose|prepare|make|brainstorm|suggest|batao|samjhao)\\b`,
+        "i"
+      ).test(rawClause);
     const payloadRaw = dwMatch[1].trim();
-    const classified = startsWithGenVerb
-      ? { mode: "generate" as const, prompt: cleanGenerationPrompt(rawClause.replace(new RegExp(`\\s+${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`, "i"), "")) }
-      : classifyWritePayload(payloadRaw, false);
-    return { kind: "app_compose", raw: input, app, ...classified };
+    const isCodeOrLongPrompt =
+      /\b(html|css|javascript|python|code|webpage|script|what\s+things|capabilities?|tell\s+me)\b/i.test(payloadRaw);
+    const classified =
+      startsWithGenVerb || isCodeOrLongPrompt
+        ? {
+            mode: "generate" as const,
+            prompt: cleanGenerationPrompt(
+              rawClause.replace(new RegExp(`\\s+${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})${fillerSuffix}$`, "i"), "")
+            ),
+          }
+        : classifyWritePayload(payloadRaw, false);
+    return attachSave({ kind: "app_compose", raw: input, app, ...classified });
   }
 
   // 5. App-prep-first Hinglish: "notepad me apni capabilities likh do" or "apni capabilities notepad me likho"
   const appMeFirstRegex = new RegExp(
-    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly)\\s+)*(?:the\\s+)?(${prepWithWord})\\s+(?:me|pe|par|in)\\s+(.+?)\\s+${writeVerbPattern}${fillerSuffix}$`,
+    `^${leadFiller}(?:the\\s+)?(${prepWithWord})\\s+(?:me|pe|par|in)\\s+(.+?)\\s+${writeVerbPattern}${fillerSuffix}$`,
     "i"
   );
   const amMatch = rawTrimmed.match(appMeFirstRegex);
   if (amMatch && amMatch[1] && amMatch[2]) {
     const app = normalizeWriteTargetApp(amMatch[1]);
     const classified = classifyWritePayload(amMatch[2], false);
-    return { kind: "app_compose", raw: input, app, ...classified };
+    return attachSave({ kind: "app_compose", raw: input, app, ...classified });
   }
 
   const suffixAppLikhRegex = new RegExp(
-    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly)\\s+)*(.+?)\\s+(?:the\\s+)?(${prepWithWord})\\s+(?:me|pe|par|in)\\s+${writeVerbPattern}${fillerSuffix}$`,
+    `^${leadFiller}(.+?)\\s+(?:the\\s+)?(${prepWithWord})\\s+(?:me|pe|par|in)\\s+${writeVerbPattern}${fillerSuffix}$`,
     "i"
   );
   const salMatch = rawTrimmed.match(suffixAppLikhRegex);
   if (salMatch && salMatch[1] && salMatch[2]) {
     const app = normalizeWriteTargetApp(salMatch[2]);
     const classified = classifyWritePayload(salMatch[1], true);
-    return { kind: "app_compose", raw: input, app, ...classified };
+    return attachSave({ kind: "app_compose", raw: input, app, ...classified });
   }
 
   // 6. Content + verb + app + postposition: "apni capabilities likh do notepad me" (for standalone "word" require prep/postposition)
   const verbBeforeAppSuffixRegex = new RegExp(
-    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly)\\s+)*(.+?)\\s+${writeVerbPattern}\\s+(?:(?:it|this|isey|ise|isko|ye|yeh)\\s+)?(?:${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})|(?:the\\s+)?(${explicitApps}))(?:\\s+(?:me|pe|par))?${fillerSuffix}$`,
+    `^${leadFiller}(.+?)\\s+${writeVerbPattern}\\s+(?:(?:it|this|isey|ise|isko|ye|yeh)\\s+)?(?:${prepPattern}\\s+(?:the\\s+)?(${prepWithWord})|(?:the\\s+)?(${explicitApps}))(?:\\s+(?:me|pe|par))?${fillerSuffix}$`,
     "i"
   );
   const vbaMatch = rawTrimmed.match(verbBeforeAppSuffixRegex);
@@ -772,7 +1161,21 @@ export function parseAppComposeCommand(input: string): Extract<FastCommand, { ki
   if (vbaMatch && vbaMatch[1] && vbaApp) {
     const app = normalizeWriteTargetApp(vbaApp);
     const classified = classifyWritePayload(vbaMatch[1], false);
-    return { kind: "app_compose", raw: input, app, ...classified };
+    return attachSave({ kind: "app_compose", raw: input, app, ...classified });
+  }
+
+  // 7. Direct write with app in the middle: "write html code in notepad telling what you can do"
+  const inlineAppWriteRegex = new RegExp(
+    `^${leadFiller}(?:${writeVerbPattern}|tell\\s+me|explain|describe|summarize|list|generate|create|draft|compose|prepare|make)\\s+(?:down\\s+)?(.+?)\\s+${prepPattern}\\s+(?:the\\s+)?(${explicitApps})\\s+(.+)${fillerSuffix}$`,
+    "i"
+  );
+  const iawMatch = rawTrimmed.match(inlineAppWriteRegex);
+  if (iawMatch && iawMatch[1] && iawMatch[2] && iawMatch[3]) {
+    const app = normalizeWriteTargetApp(iawMatch[2]);
+    const combinedPrompt = cleanGenerationPrompt(`${iawMatch[1].trim()} ${iawMatch[3].trim()}`);
+    if (combinedPrompt) {
+      return attachSave({ kind: "app_compose", raw: input, app, mode: "generate", prompt: combinedPrompt });
+    }
   }
 
   return null;
@@ -796,6 +1199,24 @@ export function routeFastCommand(input: string): FastCommand | null {
     };
   }
 
+  // Open any domain/website directly (e.g. "bro open aihireflow.in", "open github.com", "go to vercel.app/docs")
+  const WEB_TLDS =
+    "(?:com|in|org|net|io|ai|dev|co|app|xyz|me|gg|tv|edu|gov|uk|us|ca|de|fr|jp|au|tech|online|site|store|info|biz|pro|cloud|agency|design|studio|news|blog|shop|page|link|live|club|world)";
+  const openDomainRegex = new RegExp(
+    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\\s+you|could\\s+you)\\s+)*(?:(?:open|launch|visit|go\\s+to|load|browse|show(?:\\s+me)?)\\s+)?(https?:\\/\\/)?(?:www\\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.${WEB_TLDS}(?:\\/[^\\s]*)?)(?:\\s+(?:website|site|web\\s*page|page|in\\s+browser|on\\s+(?:chrome|edge|firefox)|now|please|bro|yaar))*[.!?]*$`,
+    "i"
+  );
+  const openDomainMatch = rawTrimmed.match(openDomainRegex);
+  if (openDomainMatch && openDomainMatch[2]) {
+    const protocol = openDomainMatch[1] || "https://";
+    const domainAndPath = openDomainMatch[2].replace(/[.!?]+$/, "");
+    return {
+      kind: "open_url",
+      raw: input,
+      url: `${protocol}${domainAndPath}`,
+    };
+  }
+
   // Memory command matching
   const memStore = parseMemoryStoreInput(input);
   if (memStore) {
@@ -813,6 +1234,14 @@ export function routeFastCommand(input: string): FastCommand | null {
       kind: "memory_list",
       raw: input,
     };
+  }
+
+  // Universal tab & navigation controller for ANY open website (YouTube, Instagram, LinkedIn, GitHub, etc.)
+  // Checked BEFORE memory_query and YouTube/web search so Hinglish "mera instagram khula hai reel band karke home page pe aja"
+  // or "github tab band kar de" NEVER get misrouted to memory_query or search!
+  const tabCtrlCmd = parseUniversalBrowserTabControl(rawTrimmed);
+  if (tabCtrlCmd) {
+    return tabCtrlCmd;
   }
 
   const memQuery = parseMemoryQueryInput(input);
@@ -846,6 +1275,12 @@ export function routeFastCommand(input: string): FastCommand | null {
     };
   }
 
+  // Desktop app Save / Save As follow-up (e.g. "Now save this Notepad file as hello bro")
+  const appSaveCmd = parseAppSaveCommand(rawTrimmed);
+  if (appSaveCmd) {
+    return appSaveCmd;
+  }
+
   // Compound or direct desktop writing (e.g. "tell me what things you can do and write it in notepad", "open vscode and write a ts script")
   // Check before cua_type so generative/history "type a poem in notepad" or "type it in word" uses app_compose, while literal "type Hello into notepad" still uses cua_type.
   const appComposeCmd = parseAppComposeCommand(rawTrimmed);
@@ -875,30 +1310,94 @@ export function routeFastCommand(input: string): FastCommand | null {
     return { kind: "mcp_list", raw: input };
   }
 
-  // Social messaging parser (e.g. "open linkedin and message to ojas -how are you bro", "dm ojas on insta: hey", "message ojas on linkedin -hi")
-  const pSocial1 = /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*open\s+([a-z0-9_-]+)\s+and\s+(?:send\s+(?:a\s+)?message|message|dm|text)\s+(?:to\s+)?([a-z0-9_.\s]+?)\s*[-:]\s*(.+)$/i;
-  const pSocial2 = /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:send\s+(?:a\s+)?message|message|dm|text)\s+(?:to\s+)?([a-z0-9_.\s]+?)\s+(?:on|in)\s+([a-z0-9_-]+)\s*[-:]\s*(.+)$/i;
+  // Universal Social Messaging Parser (English + Hinglish, with or without '-' / ':' separator)
+  // Handles:
+  //   - "ok now open instagram and send message tu krishna kase ha tu bhai"
+  //   - "open linkedin and message to ojas -how are you bro"
+  //   - "instagram pe krishna ko message bhej kase ha tu bhai"
+  //   - "whatsapp pe mom ko msg kar de main aa raha hu"
+  //   - "dm ojas on insta: hey", "message rahul on whatsapp kal milte hain"
+  const normalizeSocialPlatform = (rawPlat: string): string => {
+    const p = rawPlat.toLowerCase().trim();
+    if (p === "linkedln" || p === "linkdin" || p === "linkedin") return "linkedin";
+    if (p === "insta" || p === "ig" || p === "instagram" || p === "instragram") return "instagram";
+    if (p === "wa" || p === "whatsapp") return "whatsapp";
+    if (p === "tw" || p === "twitter" || p === "x") return "twitter";
+    if (p === "tg" || p === "telegram") return "telegram";
+    if (p === "dc" || p === "discord") return "discord";
+    if (p === "fb" || p === "messenger") return "messenger";
+    if (p === "slack") return "slack";
+    return p;
+  };
+  const SOCIAL_PLATFORMS_RE = "(?:linkedin|linkedln|linkdin|instagram|insta|ig|instragram|whatsapp|wa|twitter|x|telegram|tg|discord|messenger|slack)";
+  const INVALID_RECIPIENTS = new Set([
+    "to", "tu", "too", "ko", "on", "in", "pe", "par", "me", "mein", "a", "an", "the", "message", "msg", "dm", "text", "send",
+  ]);
+  const cleanRecipientName = (r: string): string =>
+    r.replace(/^(?:to|tu|too|ko)\s+/i, "").replace(/\s+(?:ko|to|tu)$/i, "").trim();
+
+  const pSocial1 =
+    /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:open|go\s+to)\s+([a-z0-9_-]+)\s+(?:and|aur)\s+(?:send\s+(?:a\s+)?(?:message|msg)|message|msg|dm|text)\s+(?:(?:to|tu|too|ko)\s+)?([a-z0-9_.\s]+?)\s*[-:]\s*(.+)$/i;
+  const pSocial2 =
+    /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:send\s+(?:a\s+)?(?:message|msg)|message|msg|dm|text)\s+(?:(?:to|tu|too|ko)\s+)?([a-z0-9_.\s]+?)\s+(?:on|in|pe|par)\s+([a-z0-9_-]+)\s*[-:]\s*(.+)$/i;
+  // Natural non-delimited: "open instagram and send message tu krishna kase ha tu bhai" / "open whatsapp and dm rahul hey bro"
+  const pSocial3 = new RegExp(
+    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\\s+you|could\\s+you)\\s+)*(?:open|go\\s+to)\\s+(${SOCIAL_PLATFORMS_RE})\\s+(?:and|aur)\\s+(?:send\\s+(?:a\\s+)?(?:message|msg)|message|msg|dm|text)\\s+(?:(?:to|tu|too)\\s+)?([a-z0-9_.]+)\\s+(?:(?:ko|that|saying)\\s+)?(.+)$`,
+    "i"
+  );
+  // Hinglish SOV: "instagram pe krishna ko message bhej kase ha tu bhai" / "whatsapp pe mom ko msg kar de main aa raha hu"
+  const pSocial4 = new RegExp(
+    `^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly)\\s+)*(${SOCIAL_PLATFORMS_RE})\\s+(?:pe|par|me|mein|on)\\s+([a-z0-9_.]+)\\s+ko\\s+(?:message|msg|dm|text)\\s+(?:bhej\\s*de|bhej\\s*do|bhejo|bhej|kar\\s*de|kar\\s*do|karo|kar|send)\\s*(?:[-:]\\s*|ki\\s+|that\\s+)?(.+)$`,
+    "i"
+  );
+
   const socialMatch1 = rawTrimmed.match(pSocial1);
   const socialMatch2 = !socialMatch1 ? rawTrimmed.match(pSocial2) : null;
-  if (socialMatch1 || socialMatch2) {
-    let platform = (socialMatch1 ? socialMatch1[1] : socialMatch2![2]).toLowerCase().trim();
-    const recipient = (socialMatch1 ? socialMatch1[2] : socialMatch2![1]).trim();
-    const message = (socialMatch1 ? socialMatch1[3] : socialMatch2![3]).trim();
+  const socialMatch3 = !socialMatch1 && !socialMatch2 ? rawTrimmed.match(pSocial3) : null;
+  const socialMatch4 = !socialMatch1 && !socialMatch2 && !socialMatch3 ? rawTrimmed.match(pSocial4) : null;
 
-    // Normalize common platform names & typos
-    if (platform === "linkedln" || platform === "linkdin" || platform === "linkedin") platform = "linkedin";
-    else if (platform === "insta" || platform === "ig" || platform === "instagram") platform = "instagram";
-    else if (platform === "wa" || platform === "whatsapp") platform = "whatsapp";
-    else if (platform === "tw" || platform === "twitter" || platform === "x") platform = "twitter";
-    else if (platform === "tg" || platform === "telegram") platform = "telegram";
+  if (socialMatch1 || socialMatch2 || socialMatch3 || socialMatch4) {
+    const rawPlatform = socialMatch1
+      ? socialMatch1[1]!
+      : socialMatch2
+        ? socialMatch2[2]!
+        : socialMatch3
+          ? socialMatch3[1]!
+          : socialMatch4![1]!;
+    const rawRecipient = socialMatch1
+      ? socialMatch1[2]!
+      : socialMatch2
+        ? socialMatch2[1]!
+        : socialMatch3
+          ? socialMatch3[2]!
+          : socialMatch4![2]!;
+    const rawMessage = socialMatch1
+      ? socialMatch1[3]!
+      : socialMatch2
+        ? socialMatch2[3]!
+        : socialMatch3
+          ? socialMatch3[3]!
+          : socialMatch4![3]!;
 
-    return {
-      kind: "social_message",
-      raw: input,
-      platform,
-      recipient,
-      message,
-    };
+    const platform = normalizeSocialPlatform(rawPlatform);
+    const recipient = cleanRecipientName(rawRecipient);
+    const message = rawMessage.trim();
+
+    if (recipient && message && !INVALID_RECIPIENTS.has(recipient.toLowerCase())) {
+      return {
+        kind: "social_message",
+        raw: input,
+        platform,
+        recipient,
+        message,
+      };
+    }
+  }
+
+  // Multi-site open in separate tabs (e.g. "Open Instagram and YouTube", "Open YouTube and Instagram in separate tabs")
+  const multiSiteCmd = parseMultiSiteOpenCommand(rawTrimmed);
+  if (multiSiteCmd) {
+    return multiSiteCmd;
   }
 
   // Check YouTube command parsing BEFORE general web actions
@@ -918,24 +1417,68 @@ export function routeFastCommand(input: string): FastCommand | null {
   }
 
   // Universal autonomous web operator parser
-  // Matches "open <site> and <goal>", "go to <site> and <goal>" with arbitrary filler words
-  // e.g. "ok now can you open linkedin and say hello to ojas", "open github and search deepseek-v3"
-  const pWebAct = /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:open|go\s+to)\s+([a-z0-9_.-]+)\s+and\s+(.+)$/i;
+  // Matches "open <url-or-site> and <goal>", "go to <url-or-site> and <goal>" with arbitrary filler words
+  // Supports full http(s):// URLs (e.g. "open https://httpbin.org/forms/post and fill the form with name=Rachit...")
+  const pWebAct = /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:open|go\s+to)\s+(https?:\/\/[^\s]+|[a-z0-9_.-]+)\s+(?:and|aur|then)\s+(.+)$/i;
   const webActMatch = rawTrimmed.match(pWebAct);
   if (
     webActMatch &&
     !["notepad", "calculator", "calc", "paint", "explorer", "cmd", "terminal", "vscode", "code", "youtube"].includes(
-      webActMatch[1].toLowerCase()
+      webActMatch[1]!.toLowerCase()
     )
   ) {
-    const site = webActMatch[1].toLowerCase().trim();
-    const actionGoal = webActMatch[2].trim();
+    const rawSite = webActMatch[1]!.trim();
+    const actionGoal = webActMatch[2]!.trim();
+    const isFullUrl = /^https?:\/\//i.test(rawSite);
+    const targetUrl = isFullUrl
+      ? rawSite
+      : rawSite.includes(".")
+        ? `https://${rawSite}`
+        : `https://${rawSite.toLowerCase()}.com`;
     return {
       kind: "browser_act",
       raw: input,
-      goal: `${site}: ${actionGoal}`,
-      targetUrl: site.startsWith("http") ? site : `https://${site}.com`,
+      goal: isFullUrl ? actionGoal : `${rawSite.toLowerCase()}: ${actionGoal}`,
+      targetUrl,
     };
+  }
+
+  // Parallel Multi-Task DAG fast route (0-LLM deterministic compound task splitter!)
+  // e.g. "git status check kar aur mere project folder ki files list kar de"
+  if (!/^https?:\/\//i.test(rawTrimmed)) {
+    const dagPreview = tryDeterministicDagPlan(rawTrimmed);
+    if (dagPreview && dagPreview.workflowParams.steps.length >= 2) {
+      return { kind: "multi_dag", raw: input };
+    }
+  }
+
+  // Fast 0-LLM Native Tools (English + Hinglish): System Info, Git Status, List Project Files
+  const lowerRaw = rawTrimmed.toLowerCase();
+  if (
+    /\b(?:cpu|ram|memory|battery|system\s+info|system\s+status|laptop\s+(?:ka\s+)?(?:status|info|specs?|health|cpu|ram))\b/i.test(
+      lowerRaw
+    ) &&
+    !/\b(kill|close|open|install|delete|remove|format)\b/i.test(lowerRaw)
+  ) {
+    return { kind: "system_info", raw: input };
+  }
+
+  if (/\b(?:git\s+status|repo\s+status|repository\s+status)\b/i.test(lowerRaw)) {
+    return { kind: "git_status", raw: input };
+  }
+
+  const isSpecialFolderLaunch =
+    /\b(?:screenshots?|downloads?|desktop|documents?|pictures?|photos?|videos?|music|appdata|temp)\s*(?:folder|directory|dir)?\b/i.test(
+      lowerRaw
+    ) && !/\bfiles?\b/i.test(lowerRaw);
+  if (
+    !isSpecialFolderLaunch &&
+    ((/\b(list|show|dikha|bata)\b/i.test(lowerRaw) &&
+      /\b(files?|folder|dir|directory|project\s+files?)\b/i.test(lowerRaw) &&
+      !/\b(open|launch|create|delete|write|edit|move|copy)\b/i.test(lowerRaw)) ||
+      /\bfiles?\s+list\s+kar/i.test(lowerRaw))
+  ) {
+    return { kind: "list_files", raw: input };
   }
 
   // Check direct special folder match first on raw or trimmed input

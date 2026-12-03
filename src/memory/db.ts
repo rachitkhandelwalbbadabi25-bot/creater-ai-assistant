@@ -329,6 +329,25 @@ function runMigrations(instance: InstanceType<typeof Database>): void {
     );
     CREATE INDEX IF NOT EXISTS idx_analytics_type ON analytics(event_type);
 
+    -- Self-Evolution: SQLite procedural playbook & learned lessons across sessions
+    CREATE TABLE IF NOT EXISTS learned_lessons (
+      id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL,
+      task_pattern TEXT NOT NULL,
+      strategy TEXT NOT NULL,
+      mistake_to_avoid TEXT DEFAULT '',
+      success_count INTEGER NOT NULL DEFAULT 0,
+      fail_count INTEGER NOT NULL DEFAULT 0,
+      confidence REAL NOT NULL DEFAULT 0.5,
+      promoted_skill INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(domain, task_pattern)
+    );
+    CREATE INDEX IF NOT EXISTS idx_learned_lessons_domain ON learned_lessons(domain);
+    CREATE INDEX IF NOT EXISTS idx_learned_lessons_confidence ON learned_lessons(confidence);
+
     -- Memory Graph: Nodes
     CREATE TABLE IF NOT EXISTS memory_nodes (
       id TEXT PRIMARY KEY,
@@ -495,6 +514,25 @@ function runMigrations(instance: InstanceType<typeof Database>): void {
     instance.exec("ALTER TABLE memory_edges ADD COLUMN confidence REAL DEFAULT 1.0");
   } catch (e) {
     // Column already exists
+  }
+
+  // Safely add session_id and is_defective columns to messages for session isolation & complaint recovery
+  try {
+    instance.exec("ALTER TABLE messages ADD COLUMN session_id TEXT DEFAULT 'default'");
+  } catch (e) {
+    // Column already exists
+  }
+
+  try {
+    instance.exec("ALTER TABLE messages ADD COLUMN is_defective INTEGER DEFAULT 0");
+  } catch (e) {
+    // Column already exists
+  }
+
+  try {
+    instance.exec("CREATE INDEX IF NOT EXISTS idx_messages_channel_session ON messages(channel, session_id)");
+  } catch (e) {
+    // Index already exists
   }
 
   log.info("All migrations applied successfully");

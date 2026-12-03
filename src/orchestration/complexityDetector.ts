@@ -63,12 +63,22 @@ export function detectComplexity(input: string): ComplexityResult {
   const researchScore = countKeywords(researchKeywords);
   const projectScore = countKeywords(projectKeywords);
 
+  // Detect compound multi-step action workflows (e.g. "search X and save summary into file.txt",
+  // "write HTML page in a.html, then check what files exist in dir")
+  const hasCompoundChain =
+    /\b(?:and|then|aur)\s+(?:please\s+)?(?:save|write|create|summarize|list|check|read|verify|send|post|put|show)\b/i.test(cleanedInput) ||
+    (/\b(?:search|research|find|look\s+up)\b/i.test(cleanedInput) &&
+      /\b(?:save|write|summary|summarize|file|document|report|html)\b/i.test(cleanedInput)) ||
+    (/\b(?:write|create|save)\b/i.test(cleanedInput) &&
+      /\b[a-z0-9_.-]+\/[a-z0-9_./-]+\.[a-z0-9]{1,6}\b/i.test(input));
+
   // Simple weighted score (0‑100)
   let score = 0;
   score += Math.min(wordCount, 50) * 1; // each word up to 50 contributes 1 point
   score += planningScore * 15;
   score += researchScore * 10;
   score += projectScore * 12;
+  if (hasCompoundChain) score += 25;
 
   // Determine level
   let complexity: ComplexityLevel = "low";

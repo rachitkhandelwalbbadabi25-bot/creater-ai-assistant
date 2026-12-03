@@ -90,8 +90,10 @@ const EnvSchema = z.object({
   NIGHT_CHECK_CRON: z.string().default("0 22 * * *"),
   DEADLINE_CHECK_CRON: z.string().default("0 9,15 * * *"),
 
-  // Browser
-  PLAYWRIGHT_HEADLESS: envBoolean.default(true),
+  // Browser (visible by default for interactive local desktop/web runs; headless in automated tests/CI)
+  PLAYWRIGHT_HEADLESS: envBoolean.default(
+    process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test" || process.env.CI === "true"
+  ),
   PLAYWRIGHT_BROWSER: z.enum(["chromium", "firefox", "webkit"]).default("chromium"),
 
   // Safety

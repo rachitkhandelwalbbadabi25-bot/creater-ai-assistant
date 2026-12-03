@@ -11,6 +11,11 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/vectors/
+src/web/data/*.db
+src/web/data/*.db-wal
+src/web/data/*.db-shm
+.creater-chrome-profile/
+src/web/.creater-chrome-profile/
 logs/*.log
 
 # Environment (NEVER commit real secrets)

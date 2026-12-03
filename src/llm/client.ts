@@ -1,20 +1,42 @@
-import type { ChatMessage } from "./ollama.js";
+import type {
+  ChatMessage,
+  ToolSchemaDefinition,
+  NativeToolCall,
+  ChatWithToolsOptions,
+  ChatWithToolsResult,
+  OllamaPriority,
+} from "./ollama.js";
 import { env } from "@config/index.js";
-import { ProviderAvailability, getProviderForModel, type ModelProvider, type GenerationOptions } from "@config/models.js";
+import {
+  ProviderAvailability,
+  getProviderForModel,
+  type ModelProvider,
+  type GenerationOptions,
+  type StructuredOutputFormat,
+} from "@config/models.js";
 import { createLogger } from "@utils/logger.js";
 import { IS_RUNTIME_DEBUG } from "@utils/perf.js";
 import { withLlmApiRetry } from "../tools/external/api.js";
 
 const log = createLogger("llm/client");
 
-export type { ChatMessage };
+export type {
+  ChatMessage,
+  ToolSchemaDefinition,
+  NativeToolCall,
+  ChatWithToolsOptions,
+  ChatWithToolsResult,
+  OllamaPriority,
+  StructuredOutputFormat,
+};
 
 export interface UnifiedChatOptions {
   model: string;
   messages: ChatMessage[];
-  // Allow any generation options defined in GenerationOptions (temperature, top_p, top_k, num_predict, repeat_penalty, stop, num_ctx)
+  // Allow any generation options defined in GenerationOptions (temperature, top_p, top_k, num_predict, repeat_penalty, stop, num_ctx, num_thread)
   options?: Partial<GenerationOptions>;
-  format?: "json";
+  format?: StructuredOutputFormat;
+  priority?: OllamaPriority;
 }
 
 function getProvider(modelId: string): ModelProvider {
@@ -350,4 +372,122 @@ export async function chatStream(
     }
     return local;
   }
+}
+
+/**
+ * Unified native tool-calling chat interface (Ollama native `tools` API by default,
+ * plus OpenAI-compatible cloud providers when configured).
+ */
+export async function chatWithTools(opts: ChatWithToolsOptions): Promise<ChatWithToolsResult> {
+  const provider = getProvider(opts.model);
+
+  if (provider === "ollama") {
+    const ollamaModule = await import("./ollama.js");
+    return ollamaModule.chatWithTools(opts);
+  }
+
+  // OpenAI-compatible native function calling (OpenAI, DeepSeek, Grok)
+  if (
+    (provider === "openai" && ProviderAvailability.openai) ||
+    (provider === "deepseek" && ProviderAvailability.deepseek) ||
+    (provider === "grok" && ProviderAvailability.grok)
+  ) {
+    const baseUrl =
+      provider === "openai"
+        ? "https://api.openai.com/v1"
+        : provider === "deepseek"
+          ? "https://api.deepseek.com/v1"
+          : "https://api.x.ai/v1";
+    const apiKey =
+      provider === "openai"
+        ? env.OPENAI_API_KEY
+        : provider === "deepseek"
+          ? env.DEEPSEEK_API_KEY
+          : env.GROK_API_KEY;
+
+    try {
+      return await withLlmApiRetry(`llm.${provider}.tools`, async () => {
+        const mappedMessages = opts.messages.map((m) => {
+          if (m.role === "tool") {
+            return { role: "tool", tool_call_id: m.tool_name || "call", content: m.content };
+          }
+          if (m.role === "assistant" && m.tool_calls?.length) {
+            return {
+              role: "assistant",
+              content: m.content || null,
+              tool_calls: m.tool_calls.map((tc, i) => ({
+                id: `call_${i}`,
+                type: "function",
+                function: {
+                  name: tc.function.name,
+                  arguments: JSON.stringify(tc.function.arguments || {}),
+                },
+              })),
+            };
+          }
+          return { role: m.role, content: m.content };
+        });
+
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: opts.model,
+            messages: mappedMessages,
+            tools: opts.tools,
+            max_tokens: opts.options?.num_predict ?? 1024,
+            temperature: opts.options?.temperature ?? 0.2,
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`${provider} tools API error ${res.status}: ${await res.text()}`);
+        }
+        const data = (await res.json()) as {
+          choices?: Array<{
+            message?: {
+              content?: string | null;
+              tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+            };
+          }>;
+        };
+        const msg = data.choices?.[0]?.message;
+        const toolCalls: NativeToolCall[] = (msg?.tool_calls || [])
+          .filter((tc) => Boolean(tc?.function?.name))
+          .map((tc, idx) => {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = tc.function?.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+            } catch {
+              parsedArgs = {};
+            }
+            return {
+              id: tc.id || `call_${Date.now()}_${idx + 1}`,
+              name: tc.function!.name!,
+              arguments: parsedArgs,
+            };
+          });
+        return {
+          content: (msg?.content ?? "").trim(),
+          toolCalls,
+          finishReason: toolCalls.length > 0 ? "tool_calls" : "stop",
+        };
+      });
+    } catch (err) {
+      log.warn(`Cloud tool calling (${provider}) failed, falling back to local Ollama`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      const ollamaModule = await import("./ollama.js");
+      return ollamaModule.chatWithTools({ ...opts, model: env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b" });
+    }
+  }
+
+  // Fallback for Anthropic/Gemini or unconfigured cloud -> local Ollama native tool calling
+  const ollamaModule = await import("./ollama.js");
+  return ollamaModule.chatWithTools({
+    ...opts,
+    model: env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b",
+  });
 }

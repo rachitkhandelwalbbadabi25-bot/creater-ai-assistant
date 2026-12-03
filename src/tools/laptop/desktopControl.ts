@@ -10,17 +10,26 @@ import { promisify } from "util";
 import { createLogger } from "@utils/logger.js";
 import { validateFileOp } from "../safety.js";
 import { clipboardOp } from "./system.js";
+import { resourceLanes } from "../../runtime/resourceLanes.js";
+
+/** Short-lived UIA surface inspection cache (500ms TTL) to avoid redundant OCR/UIA scans */
+let cachedDesktopSurface: { key: string; timestamp: number; value: DesktopBrowserSurface } | null = null;
+const SURFACE_CACHE_TTL_MS = 500;
+
+export function invalidateDesktopSurfaceCache(): void {
+  cachedDesktopSurface = null;
+}
 
 const execFileAsync = promisify(execFile);
 const log = createLogger("tools/desktopControl");
 
 function getScriptPath(): string {
   const candidates = [
-    path.resolve(__dirname, "desktopControl.ps1"),
     path.resolve(process.cwd(), "src/tools/laptop/desktopControl.ps1"),
     path.resolve(process.cwd(), "../../src/tools/laptop/desktopControl.ps1"),
     path.resolve(process.cwd(), "../src/tools/laptop/desktopControl.ps1"),
     path.resolve(__dirname, "../../../../src/tools/laptop/desktopControl.ps1"),
+    path.resolve(__dirname, "desktopControl.ps1"),
     "D:\\creater-ai-assistant\\src\\tools\\laptop\\desktopControl.ps1",
   ];
   for (const c of candidates) {
@@ -558,13 +567,48 @@ export async function focusDesktopWindow(
 }
 
 /**
+ * Finds and activates a specific open browser tab across Chrome / Edge / Brave / Firefox.
+ * Uses active window title fast-path first, then Windows UI Automation TabItem selection so
+ * background tabs in the same browser window as Creater AI Web UI are switched cleanly
+ * without ever overwriting or closing the Creater AI tab.
+ */
+export async function focusDesktopBrowserTab(
+  siteHint?: string,
+  targetBrowser = "chrome"
+): Promise<{
+  success: boolean;
+  found: boolean;
+  tabMatched?: boolean;
+  title?: string;
+  tabName?: string;
+  pid?: number;
+  method?: string;
+  message?: string;
+}> {
+  const args = ["-Action", "focusbrowsertab", "-TargetWindow", targetBrowser];
+  if (siteHint) {
+    args.push("-SiteHint", siteHint);
+  }
+  return runDesktopControl(args);
+}
+
+/**
  * Inspects a live desktop browser window's web content area via Windows UI Automation + WinRT OCR,
  * returning clickable UI controls and OCR text lines with exact screen coordinates.
+ * Uses a 500ms cache (unless bypassCache=true) to cut redundant UIA/OCR latency.
  */
 export async function inspectDesktopBrowserSurface(
   targetWindow = "chrome",
-  siteHint?: string
+  siteHint?: string,
+  bypassCache = false
 ): Promise<DesktopBrowserSurface> {
+  const cacheKey = `${targetWindow.toLowerCase()}|${(siteHint || "").toLowerCase()}`;
+  if (!bypassCache && cachedDesktopSurface && cachedDesktopSurface.key === cacheKey) {
+    if (Date.now() - cachedDesktopSurface.timestamp < SURFACE_CACHE_TTL_MS) {
+      return cachedDesktopSurface.value;
+    }
+  }
+
   const args = ["-Action", "inspectbrowser", "-TargetWindow", targetWindow];
   if (siteHint) {
     args.push("-SiteHint", siteHint);
@@ -584,7 +628,7 @@ export async function inspectDesktopBrowserSurface(
     : res?.elements
       ? [res.elements]
       : [];
-  return {
+  const surface: DesktopBrowserSurface = {
     success: Boolean(res?.success),
     title: res?.title,
     bounds: res?.bounds,
@@ -597,30 +641,143 @@ export async function inspectDesktopBrowserSurface(
       id: `@d${idx + 1}`,
     })),
   };
+  if (surface.success) {
+    cachedDesktopSurface = { key: cacheKey, timestamp: Date.now(), value: surface };
+  }
+  return surface;
+}
+
+export interface DesktopBatchStep {
+  action: "move" | "click" | "type" | "key" | "sleep" | "focuswindow" | "clickandpaste" | "uiasetvalue" | "uiainvoke";
+  params?: Record<string, unknown>;
+}
+
+export interface DesktopBatchResult {
+  success: boolean;
+  action: "batch";
+  completed: number;
+  total: number;
+  results: DesktopControlResult[];
+  error?: string;
+}
+
+/**
+ * Executes multiple desktop actions in a SINGLE Persistent PowerShell Worker RPC roundtrip
+ * under an exclusive DesktopLease (preventing multi-task focus/mouse/clipboard collisions).
+ */
+export async function executeDesktopBatch(
+  steps: DesktopBatchStep[],
+  owner = "desktop-batch"
+): Promise<DesktopBatchResult> {
+  invalidateDesktopSurfaceCache();
+  if (steps.length === 0) {
+    return { success: true, action: "batch", completed: 0, total: 0, results: [] };
+  }
+  if (process.platform !== "win32") {
+    return {
+      success: true,
+      action: "batch",
+      completed: steps.length,
+      total: steps.length,
+      results: steps.map((s) => ({ success: true, simulated: true, action: s.action })),
+    };
+  }
+
+  return resourceLanes.desktop.withLease(owner, async () => {
+    const capped = steps.slice(0, 24);
+    try {
+      return await desktopWorker.sendRequest<DesktopBatchResult>("batch", { Steps: capped }, 20000);
+    } catch (err) {
+      log.warn("Desktop batch RPC failed, executing steps sequentially", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      const results: DesktopControlResult[] = [];
+      for (const s of capped) {
+        if (s.action === "sleep") {
+          const ms = Number(s.params?.SleepMs ?? 150);
+          await new Promise((r) => setTimeout(r, ms));
+          results.push({ success: true, action: "sleep" });
+          continue;
+        }
+        const args = ["-Action", s.action];
+        for (const [k, v] of Object.entries(s.params ?? {})) {
+          if (v !== undefined && v !== null) args.push(`-${k}`, String(v));
+        }
+        const res = await runDesktopControl(args);
+        results.push(res);
+        if (!res.success) {
+          return {
+            success: false,
+            action: "batch",
+            completed: results.length - 1,
+            total: capped.length,
+            results,
+            error: res.error,
+          };
+        }
+      }
+      return { success: true, action: "batch", completed: results.length, total: capped.length, results };
+    }
+  });
+}
+
+/** Direct Windows UIA ValuePattern.SetValue (no mouse move, no clipboard collision) */
+export async function uiaSetValue(text: string, controlName?: string): Promise<DesktopActionResult> {
+  invalidateDesktopSurfaceCache();
+  return resourceLanes.desktop.withLease("uia-set-value", async () => {
+    const args = ["-Action", "uiasetvalue", "-Text", text];
+    if (controlName) args.push("-TargetWindow", controlName);
+    return runDesktopControl<DesktopActionResult>(args);
+  });
+}
+
+/** Direct Windows UIA InvokePattern.Invoke (clicks native button without moving mouse) */
+export async function uiaInvokeControl(controlName: string): Promise<DesktopActionResult> {
+  invalidateDesktopSurfaceCache();
+  return resourceLanes.desktop.withLease("uia-invoke", async () => {
+    return runDesktopControl<DesktopActionResult>(["-Action", "uiainvoke", "-TargetWindow", controlName]);
+  });
 }
 
 /**
  * Pastes text reliably into the currently focused desktop input using clipboard + Ctrl+V
- * (avoiding SendKeys special-character escaping bugs), optionally pressing Enter to submit.
+ * under an exclusive DesktopLease with automatic clipboard save/restore.
  */
 export async function pasteDesktopText(text: string, submit = false): Promise<DesktopActionResult> {
-  await clipboardOp("write", text);
-  await new Promise((r) => setTimeout(r, 80));
-  const pasteRes = await pressDesktopKey("^v");
-  if (submit && pasteRes.success) {
-    await new Promise((r) => setTimeout(r, 120));
-    await pressDesktopKey("{ENTER}");
-  }
-  return {
-    ...pasteRes,
-    action: "paste",
-    textLength: text.length,
-  };
+  invalidateDesktopSurfaceCache();
+  return resourceLanes.desktop.withLease(
+    "paste-desktop",
+    async () => {
+      await clipboardOp("write", text);
+      await new Promise((r) => setTimeout(r, 60));
+      const pasteRes = await pressDesktopKey("^v");
+      if (submit && pasteRes.success) {
+        await new Promise((r) => setTimeout(r, 100));
+        await pressDesktopKey("{ENTER}");
+      }
+      return {
+        ...pasteRes,
+        action: "paste",
+        textLength: text.length,
+      };
+    },
+    {
+      clipboard: {
+        read: async () => {
+          const r = await clipboardOp("read").catch(() => undefined);
+          return typeof r === "string" ? r : undefined;
+        },
+        write: async (orig) => {
+          await clipboardOp("write", orig);
+        },
+      },
+    }
+  );
 }
 
 /**
  * Clicks target desktop coordinates, selects all, pastes text cleanly, and optionally submits
- * with Enter in a single native PowerShell invocation.
+ * with Enter under an exclusive DesktopLease with automatic clipboard preservation.
  */
 export async function clickAndPasteDesktop(
   x: number,
@@ -628,26 +785,49 @@ export async function clickAndPasteDesktop(
   text: string,
   submit = false
 ): Promise<DesktopActionResult> {
-  const args = [
-    "-Action",
-    "clickandpaste",
-    "-X",
-    String(Math.round(x)),
-    "-Y",
-    String(Math.round(y)),
-    "-Text",
-    text,
-    ...(submit ? ["-Key", "{ENTER}"] : []),
-  ];
-  const res = (await runDesktopControl(args)) as DesktopActionResult;
-  if (res?.success || /editable/i.test(res?.error || "")) {
-    return res;
-  }
-  // Safe fallback if native clickandpaste fails for transport reasons (never when target is non-editable)
-  await clickDesktop(x, y, "left");
-  await new Promise((r) => setTimeout(r, 180));
-  await pressDesktopKey("^a").catch(() => {});
-  return pasteDesktopText(text, submit);
+  invalidateDesktopSurfaceCache();
+  return resourceLanes.desktop.withLease(
+    "click-and-paste",
+    async () => {
+      const args = [
+        "-Action",
+        "clickandpaste",
+        "-X",
+        String(Math.round(x)),
+        "-Y",
+        String(Math.round(y)),
+        "-Text",
+        text,
+        ...(submit ? ["-Key", "{ENTER}"] : []),
+      ];
+      const res = (await runDesktopControl(args)) as DesktopActionResult;
+      if (res?.success || /editable/i.test(res?.error || "")) {
+        return res;
+      }
+      await clickDesktop(x, y, "left");
+      await new Promise((r) => setTimeout(r, 140));
+      await pressDesktopKey("^a").catch(() => {});
+      await clipboardOp("write", text);
+      await new Promise((r) => setTimeout(r, 60));
+      const pasteRes = await pressDesktopKey("^v");
+      if (submit && pasteRes.success) {
+        await new Promise((r) => setTimeout(r, 100));
+        await pressDesktopKey("{ENTER}");
+      }
+      return { ...pasteRes, action: "paste", textLength: text.length };
+    },
+    {
+      clipboard: {
+        read: async () => {
+          const r = await clipboardOp("read").catch(() => undefined);
+          return typeof r === "string" ? r : undefined;
+        },
+        write: async (orig) => {
+          await clipboardOp("write", orig);
+        },
+      },
+    }
+  );
 }
 
 /**
@@ -657,7 +837,7 @@ export async function clickAndPasteDesktop(
 export async function writeToDesktopApp(
   targetApp: string,
   text: string
-): Promise<DesktopActionResult & { found?: boolean; title?: string }> {
+): Promise<DesktopActionResult & { found?: boolean; title?: string; partialSuccess?: boolean; verified?: boolean; typedChars?: number; warning?: string }> {
   const b64 = Buffer.from(text, "utf8").toString("base64");
   return runDesktopControl([
     "-Action",

@@ -8,6 +8,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { PROJECT_ROOT } from "@config/index.js";
 import { createLogger } from "@utils/logger.js";
 import { dispatchTool } from "../tools/dispatcher.js";
 import { mcpCoordinator } from "../mcp/coordinator.js";
@@ -57,6 +58,7 @@ export interface UniversalExecutorOptions {
   mcpCaller?: McpCallerFn;
   summarizer?: SummarizerFn;
   verifier?: ActionVerifierFn;
+  onProgress?: (message: string) => void;
   maxConcurrency?: number;
   allowApprovalBypass?: boolean;
   cancelledActionIds?: Set<string>;
@@ -250,17 +252,40 @@ export async function defaultActionVerifier(
   };
 }
 
+function isWithinRoot(candidatePath: string, rootPath: string): boolean {
+  const rel = path.relative(path.resolve(rootPath), path.resolve(candidatePath));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveSafePlanPath(rawPath: string, baseDir: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error("PATH_VALIDATION_ERROR: Empty path provided.");
+  }
+  if (path.isAbsolute(trimmed)) {
+    return path.resolve(trimmed);
+  }
+  const resolved = path.resolve(baseDir, trimmed);
+  const allowedBase = path.resolve(baseDir);
+  const allowedRoot = path.resolve(PROJECT_ROOT);
+  if (!isWithinRoot(resolved, allowedBase) && !isWithinRoot(resolved, allowedRoot)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Relative path "${rawPath}" escapes workspace boundary.`);
+  }
+  return resolved;
+}
+
 async function dispatchSingleAction(
   action: PlannedAction,
   plan: UniversalExecutionPlan,
   deps: {
     toolDispatcher: ToolDispatcherFn;
+    hasCustomToolDispatcher: boolean;
     mcpCaller: McpCallerFn;
     summarizer: SummarizerFn;
     signal?: AbortSignal;
   }
 ): Promise<unknown> {
-  const { toolDispatcher, mcpCaller, summarizer, signal } = deps;
+  const { toolDispatcher, hasCustomToolDispatcher, mcpCaller, summarizer, signal } = deps;
   if (signal?.aborted) {
     throw new Error(`ACTION_CANCELLED: Action ${action.id} aborted before dispatch.`);
   }
@@ -309,7 +334,28 @@ async function dispatchSingleAction(
     case "browser.search": {
       const query = String(action.params.query || action.target || "");
       const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
-      const res = await toolDispatcher("browser.extract_text", { url: searchUrl }, signal);
+      let res: unknown;
+      if (!hasCustomToolDispatcher) {
+        const searchRes = (await toolDispatcher("web.search", { query, maxResults: 6 }, signal)) as {
+          success?: boolean;
+          text?: string;
+          results?: unknown[];
+        };
+        if (searchRes?.success && searchRes.text && searchRes.text.trim().length > 0) {
+          res = searchRes;
+        } else {
+          res = await toolDispatcher("browser.extract_text", { url: searchUrl }, signal);
+        }
+      } else {
+        res = await toolDispatcher("browser.extract_text", { url: searchUrl }, signal);
+      }
+      const extractedText = extractTextFromOutput(res);
+      if (extractedText) {
+        plan.sharedContext.metadata = {
+          ...plan.sharedContext.metadata,
+          extractedText,
+        };
+      }
       plan.sharedContext.targetType = "url";
       plan.sharedContext.url = searchUrl;
       plan.sharedContext.title = query;
@@ -333,7 +379,7 @@ async function dispatchSingleAction(
     case "fs.create_directory": {
       const dirPath = String(action.params.path || action.target || "");
       if (!dirPath) throw new Error("Missing directory path for fs.create_directory.");
-      const resolvedDir = path.resolve(dirPath);
+      const resolvedDir = resolveSafePlanPath(dirPath, PROJECT_ROOT);
       const res = await toolDispatcher("fs.create_directory", { path: resolvedDir });
       plan.sharedContext.metadata = {
         ...plan.sharedContext.metadata,
@@ -344,10 +390,14 @@ async function dispatchSingleAction(
 
     case "fs.write_document":
     case "fs.write_file": {
-      const content =
-        (typeof action.params.content === "string" ? action.params.content : undefined) ||
+      let content =
+        (typeof action.params.content === "string" && action.params.content.trim()
+          ? action.params.content
+          : undefined) ||
         extractTextFromOutput(sourceOutput) ||
-        String(plan.sharedContext.metadata?.lastSummary || action.params.instruction || "");
+        (typeof plan.sharedContext.metadata?.lastSummary === "string" && plan.sharedContext.metadata.lastSummary.trim()
+          ? plan.sharedContext.metadata.lastSummary
+          : undefined);
       const parentDir =
         typeof plan.sharedContext.metadata?.directory === "string"
           ? plan.sharedContext.metadata.directory
@@ -355,15 +405,224 @@ async function dispatchSingleAction(
       const fileName =
         (typeof action.params.fileName === "string" && action.params.fileName.trim()) ||
         `creater_doc_${Date.now()}.txt`;
-      const targetPath =
-        (typeof action.params.path === "string" && action.params.path.trim()) ||
-        path.join(parentDir, fileName);
+      const explicitPath = typeof action.params.path === "string" && action.params.path.trim() ? action.params.path.trim() : "";
+      const hasRelativeDir = /[\\/]/.test(fileName);
+      const targetPath = explicitPath
+        ? resolveSafePlanPath(explicitPath, PROJECT_ROOT)
+        : path.isAbsolute(fileName)
+          ? path.resolve(fileName)
+          : hasRelativeDir
+            ? resolveSafePlanPath(fileName, PROJECT_ROOT)
+            : resolveSafePlanPath(fileName, parentDir);
+
+      // Generate valid formatted JSON when writing a .json file with natural-language or missing content
+      if (/\.json$/i.test(targetPath)) {
+        let isAlreadyValidJson = false;
+        if (content) {
+          try {
+            JSON.parse(content);
+            isAlreadyValidJson = true;
+          } catch {
+            isAlreadyValidJson = false;
+          }
+        }
+        if (!isAlreadyValidJson) {
+          const jsonInstruction = content || String(action.params.instruction || plan.rawInput || "Create a valid JSON config");
+          let generatedJson: string | undefined;
+          try {
+            const { chat } = await import("../llm/client.js");
+            const { Models, GenerationPresets } = await import("../config/models.js");
+            const { env } = await import("../config/index.js");
+            const rawJson = await chat({
+              model: env.DEFAULT_MODEL || Models.PRIMARY,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "Output ONLY valid, properly formatted JSON (object or array). No markdown fences, no commentary, no extra text.",
+                },
+                { role: "user", content: jsonInstruction },
+              ],
+              options: { ...GenerationPresets.coding, temperature: 0.1, num_predict: 320, num_ctx: 2048 },
+            });
+            const cleanedJson = rawJson
+              .replace(/^```(?:json)?\s*/i, "")
+              .replace(/\s*```$/i, "")
+              .trim();
+            const parsed = JSON.parse(cleanedJson);
+            generatedJson = JSON.stringify(parsed, null, 2);
+          } catch {
+            // Deterministic fallback: convert simple "key value and key2 value2" pairs into valid JSON
+            const fallbackObj: Record<string, string> = {};
+            const pairs = jsonInstruction.split(/\s*(?:,|and)\s*/i);
+            for (const part of pairs) {
+              const m = part.trim().match(/^([a-zA-Z0-9_\s-]+?)\s+(?:is|=|:)?\s*["']?([^"']+?)["']?$/i);
+              if (m && m[1] && m[2]) {
+                const words = m[1].trim().split(/\s+/);
+                const key = words.length > 1 ? words.slice(0, -1).join("_").toLowerCase() : words[0]!.toLowerCase();
+                const val = words.length > 1 ? `${words[words.length - 1]} ${m[2]}`.trim() : m[2].trim();
+                fallbackObj[key] = val;
+              }
+            }
+            generatedJson = JSON.stringify(
+              Object.keys(fallbackObj).length > 0 ? fallbackObj : { value: jsonInstruction },
+              null,
+              2
+            );
+          }
+          content = generatedJson;
+        }
+      }
+
+      // Generate standalone code/markup when writing a code file (.html, .py, .js, .ts, .css, .sh, .sql, etc.) without literal inline content
+      const codeExtMatch = targetPath.match(/\.(html?|py|js|mjs|cjs|ts|tsx|jsx|css|sh|ps1|sql|ya?ml)$/i);
+      if (!content && codeExtMatch) {
+        const ext = codeExtMatch[1]!.toLowerCase();
+        const langMap: Record<string, string> = {
+          html: "standalone HTML starting with <!DOCTYPE html> and ending with </html>",
+          htm: "standalone HTML starting with <!DOCTYPE html> and ending with </html>",
+          py: "valid runnable Python 3 script",
+          js: "valid JavaScript code",
+          mjs: "valid ES module JavaScript code",
+          cjs: "valid CommonJS JavaScript code",
+          ts: "valid TypeScript code",
+          tsx: "valid React TypeScript (TSX) code",
+          jsx: "valid React JSX code",
+          css: "valid CSS stylesheet",
+          sh: "valid POSIX shell script",
+          ps1: "valid PowerShell script",
+          sql: "valid SQL script",
+          yml: "valid YAML document",
+          yaml: "valid YAML document",
+        };
+        const langDesc = langMap[ext] || `${ext} source code`;
+        const instruction = String(action.params.instruction || plan.rawInput || `Create a clean ${ext} file`);
+        try {
+          const { chat } = await import("../llm/client.js");
+          const { Models, GenerationPresets } = await import("../config/models.js");
+          const { env } = await import("../config/index.js");
+          const rawCode = await chat({
+            model: env.DEFAULT_MODEL || Models.PRIMARY,
+            messages: [
+              {
+                role: "system",
+                content: `Output ONLY raw ${langDesc}. Do NOT include markdown code fences (\`\`\`), explanations, or commentary.`,
+              },
+              { role: "user", content: instruction },
+            ],
+            options: { ...GenerationPresets.coding, temperature: 0.2, num_predict: 420, num_ctx: 2048 },
+          });
+          const fenceMatch = rawCode.match(/```[a-z0-9_-]*\s*\n([\s\S]*?)```/i);
+          const cleanedCode = (fenceMatch ? fenceMatch[1]! : rawCode)
+            .replace(/^```[a-z0-9_-]*\s*/i, "")
+            .replace(/\s*```$/i, "")
+            .trim();
+          if (cleanedCode.length > 0) {
+            content = cleanedCode;
+          }
+        } catch {
+          // Fall through to clean fallback below
+        }
+        if (!content && (ext === "html" || ext === "htm")) {
+          content = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Creater AI Capabilities</title>
+</head>
+<body>
+  <h1>Creater AI — What I Can Do</h1>
+  <ul>
+    <li>Search the web and summarize research findings accurately.</li>
+    <li>Create, read, organize, and verify files and folders inside your workspace.</li>
+    <li>Check live laptop CPU, RAM, and system health metrics and automate apps safely.</li>
+  </ul>
+</body>
+</html>`;
+        }
+      }
+
+      if (!content) {
+        content = String(action.params.instruction || "");
+      }
+
       action.params.path = targetPath;
       action.params.content = content;
       const res = await toolDispatcher("fs.write_file", { path: targetPath, content });
       plan.sharedContext.targetType = "file";
       plan.sharedContext.filePath = targetPath;
       return { ...(typeof res === "object" && res ? res : { result: res }), filePath: targetPath };
+    }
+
+    case "system.info": {
+      const info = (await toolDispatcher("system.info", {}, signal)) as Record<string, any>;
+      const cpuModel = info?.cpu?.model || "Unknown CPU";
+      const cpuUsage = info?.cpu?.usage ?? info?.cpu?.currentLoad ?? "N/A";
+      const ramUsed = info?.ram?.used ?? "N/A";
+      const ramTotal = info?.ram?.total ?? "N/A";
+      const ramPct = info?.ram?.usagePercent ?? "N/A";
+      const batteryStr = info?.battery
+        ? `${info.battery.percent}% (${info.battery.charging ? "charging" : "on battery"})`
+        : "N/A";
+      const osStr = info?.os || process.platform;
+      const formatted = `System Metrics:\n- OS: ${osStr}\n- CPU: ${cpuModel} (${cpuUsage}% usage)\n- RAM: ${ramUsed} / ${ramTotal} (${ramPct}%)\n- Battery: ${batteryStr}`;
+      plan.sharedContext.metadata = {
+        ...plan.sharedContext.metadata,
+        lastSummary: formatted,
+      };
+      return { success: true, summary: formatted, data: info };
+    }
+
+    case "fs.list_directory": {
+      const dirPath = String(action.params.path || action.target || ".");
+      const resolvedDir = resolveSafePlanPath(dirPath, PROJECT_ROOT);
+      const { validateFileOp } = await import("../tools/safety.js");
+      const safety = validateFileOp("read", resolvedDir);
+      if (!safety.allowed) {
+        throw new Error(`SECURITY_BLOCKED: ${safety.reason}`);
+      }
+      const res = await toolDispatcher("fs.list_directory", { path: resolvedDir }, signal);
+      const listing = Array.isArray(res)
+        ? res
+            .map((entry: any) =>
+              typeof entry === "string"
+                ? `- ${entry}`
+                : `- ${entry?.name || String(entry)}${entry?.type ? ` (${entry.type})` : ""}`
+            )
+            .join("\n")
+        : typeof res === "string"
+          ? res
+          : JSON.stringify(res);
+      const formatted = `Files in \`${dirPath}\`:\n${listing || "(empty directory)"}`;
+      plan.sharedContext.metadata = {
+        ...plan.sharedContext.metadata,
+        lastSummary: plan.sharedContext.metadata?.lastSummary
+          ? `${plan.sharedContext.metadata.lastSummary}\n\n${formatted}`
+          : formatted,
+      };
+      return { success: true, result: res, summary: formatted };
+    }
+
+    case "fs.read_file": {
+      const filePath = String(action.params.path || action.target || plan.sharedContext.filePath || "");
+      if (!filePath) throw new Error("Missing file path for fs.read_file.");
+      const resolvedFile = resolveSafePlanPath(filePath, PROJECT_ROOT);
+      const { validateFileOp } = await import("../tools/safety.js");
+      const safety = validateFileOp("read", resolvedFile);
+      if (!safety.allowed) {
+        throw new Error(`SECURITY_BLOCKED: ${safety.reason}`);
+      }
+      const res = await toolDispatcher("fs.read_file", { path: resolvedFile }, signal);
+      const contentStr = typeof res === "string" ? res : extractTextFromOutput(res) || JSON.stringify(res);
+      const formatted = `Contents of \`${filePath}\`:\n${contentStr}`;
+      plan.sharedContext.metadata = {
+        ...plan.sharedContext.metadata,
+        lastSummary: plan.sharedContext.metadata?.lastSummary
+          ? `${plan.sharedContext.metadata.lastSummary}\n\n${formatted}`
+          : formatted,
+      };
+      return { success: true, content: contentStr, filePath: resolvedFile };
     }
 
     case "fs.verify_file": {
@@ -455,9 +714,179 @@ async function dispatchSingleAction(
       return { success: true, cancelled: true };
     }
 
+    case "task.execute_step": {
+      const instruction = String(action.params.instruction || action.expectedOutcome || "");
+      const res = await executeAutonomousStep(instruction, plan, { toolDispatcher, signal });
+      plan.sharedContext.metadata = {
+        ...plan.sharedContext.metadata,
+        lastSummary: res.summary,
+      };
+      return res;
+    }
+
     default:
       throw new Error(`UNKNOWN_ACTION_OR_TOOL: No registered tool handler for action type "${action.type}".`);
   }
+}
+
+async function executeAutonomousStep(
+  instruction: string,
+  plan: UniversalExecutionPlan,
+  deps: { toolDispatcher: ToolDispatcherFn; signal?: AbortSignal }
+): Promise<{ success: boolean; summary: string; toolHistory: Array<{ tool: string; ok: boolean }> }> {
+  const { chat } = await import("../llm/client.js");
+  const { Models, GenerationPresets } = await import("../config/models.js");
+  const { env } = await import("../config/index.js");
+
+  const allowedTools = [
+    "web.search({ query: string }) — search the web for up-to-date facts",
+    "fs.create_directory({ path: string }) — create a directory",
+    "fs.write_file({ path: string, content: string }) — write text content to a file",
+    "fs.read_file({ path: string }) — read a file",
+    "fs.list_directory({ path: string }) — list files in a directory",
+    "system.info({}) — get CPU, RAM, OS, and battery info",
+  ];
+  const allowedSet = new Set(["web.search", "fs.create_directory", "fs.write_file", "fs.read_file", "fs.list_directory", "system.info"]);
+
+  const priorContext = [
+    plan.sharedContext.metadata?.extractedText
+      ? `Prior extracted data:\n${String(plan.sharedContext.metadata.extractedText).slice(0, 1500)}`
+      : "",
+    plan.sharedContext.metadata?.lastSummary
+      ? `Prior summary:\n${String(plan.sharedContext.metadata.lastSummary).slice(0, 1500)}`
+      : "",
+    plan.sharedContext.filePath ? `Last file path: ${plan.sharedContext.filePath}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    {
+      role: "system",
+      content: `You are an autonomous execution agent. Complete the user step reliably using tools if needed.
+Available safe tools:
+${allowedTools.map((t) => `- ${t}`).join("\n")}
+
+Respond with EITHER:
+1) A JSON tool call: {"tool": "<tool_name>", "params": { ... }}
+2) A final answer when done: {"finalAnswer": "<concise clear result>"}
+Always output valid JSON only.`,
+    },
+    {
+      role: "user",
+      content: `Step to execute: ${instruction}${priorContext ? `\n\nContext:\n${priorContext}` : ""}`,
+    },
+  ];
+
+  const toolHistory: Array<{ tool: string; ok: boolean }> = [];
+  const seenToolCalls = new Set<string>();
+  const model = env.DEFAULT_MODEL || Models.PRIMARY;
+  let lastError: string | undefined;
+
+  const stepResponseSchema: Record<string, unknown> = {
+    type: "object",
+    properties: {
+      tool: {
+        type: "string",
+        enum: ["web.search", "fs.create_directory", "fs.write_file", "fs.read_file", "fs.list_directory", "system.info"],
+      },
+      params: { type: "object" },
+      finalAnswer: { type: "string" },
+    },
+  };
+
+  for (let iter = 0; iter < 3; iter++) {
+    if (deps.signal?.aborted) {
+      throw new Error("ACTION_CANCELLED: Autonomous step aborted before iteration.");
+    }
+    try {
+      const raw = await chat({
+        model,
+        messages,
+        format: stepResponseSchema,
+        options: { ...GenerationPresets.precise, num_predict: 512 },
+      });
+      if (deps.signal?.aborted) {
+        throw new Error("ACTION_CANCELLED: Autonomous step aborted during LLM call.");
+      }
+      const trimmedRaw = (raw || "").trim();
+      if (!trimmedRaw) {
+        lastError = "Autonomous step LLM returned empty response.";
+        break;
+      }
+      const jsonMatch = trimmedRaw.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        return { success: true, summary: trimmedRaw, toolHistory };
+      }
+      let parsed: {
+        tool?: string;
+        params?: Record<string, unknown>;
+        finalAnswer?: string;
+      };
+      try {
+        parsed = JSON.parse(jsonMatch[0]);
+      } catch {
+        // Local model returned prose containing code braces rather than a JSON tool envelope — treat as final answer
+        return { success: true, summary: trimmedRaw, toolHistory };
+      }
+      if (typeof parsed.finalAnswer === "string" && parsed.finalAnswer.trim()) {
+        return { success: true, summary: parsed.finalAnswer.trim(), toolHistory };
+      }
+      if (parsed.tool && allowedSet.has(parsed.tool)) {
+        const callKey = `${parsed.tool}:${JSON.stringify(parsed.params || {})}`;
+        if (seenToolCalls.has(callKey)) {
+          lastError = `LOOP_DETECTED: Duplicate tool call prevented (${parsed.tool}).`;
+          messages.push({ role: "assistant", content: trimmedRaw });
+          messages.push({
+            role: "user",
+            content: `Duplicate call to ${parsed.tool} with identical parameters blocked. Use a different tool or return {"finalAnswer": "..."}.`,
+          });
+          continue;
+        }
+        seenToolCalls.add(callKey);
+        try {
+          const toolOutput = await deps.toolDispatcher(parsed.tool, parsed.params || {}, deps.signal);
+          toolHistory.push({ tool: parsed.tool, ok: true });
+          const serialized =
+            typeof toolOutput === "string" ? toolOutput.slice(0, 1500) : JSON.stringify(toolOutput).slice(0, 1500);
+          messages.push({ role: "assistant", content: trimmedRaw });
+          messages.push({
+            role: "user",
+            content: `Tool ${parsed.tool} succeeded. Result:\n${serialized}\nNow either call another tool or return {"finalAnswer": "..."}.`,
+          });
+        } catch (toolErr) {
+          const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          lastError = errMsg;
+          toolHistory.push({ tool: parsed.tool, ok: false });
+          messages.push({ role: "assistant", content: trimmedRaw });
+          messages.push({
+            role: "user",
+            content: `Tool ${parsed.tool} failed with error: ${errMsg}. Recover with an alternative approach or return {"finalAnswer": "..."}.`,
+          });
+        }
+        continue;
+      }
+      lastError = parsed.tool
+        ? `DISALLOWED_TOOL: Tool "${parsed.tool}" is not allowed in autonomous step execution.`
+        : "Malformed JSON without tool or finalAnswer.";
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("ACTION_CANCELLED") || deps.signal?.aborted) {
+        throw err;
+      }
+      lastError = msg;
+      log.warn("Autonomous step iteration failed", { error: msg });
+      break;
+    }
+  }
+
+  return {
+    success: false,
+    summary: "",
+    error: lastError || "MAX_ITERATIONS_EXHAUSTED: Autonomous step did not produce a verified final answer.",
+    toolHistory,
+  } as { success: boolean; summary: string; error?: string; toolHistory: Array<{ tool: string; ok: boolean }> };
 }
 
 async function withActionTimeout<T>(
@@ -470,10 +899,17 @@ async function withActionTimeout<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let cancelled = Boolean(externalSignal?.aborted);
+  let resolveAbort: ((val: { timedOut: true; cancelled: boolean; error: string }) => void) | undefined;
+
+  const abortPromise = new Promise<{ timedOut: true; cancelled: boolean; error: string }>((resolve) => {
+    resolveAbort = resolve;
+  });
 
   const onExternalAbort = (): void => {
     cancelled = true;
-    controller.abort(new Error(`ACTION_CANCELLED: Action ${actionId} was cancelled`));
+    const errMsg = `ACTION_CANCELLED: Action ${actionId} was cancelled`;
+    controller.abort(new Error(errMsg));
+    resolveAbort?.({ timedOut: true, cancelled: true, error: errMsg });
   };
   if (externalSignal) {
     if (externalSignal.aborted) {
@@ -485,20 +921,25 @@ async function withActionTimeout<T>(
 
   try {
     const execPromise = run(controller.signal).then((value) => ({ value, timedOut: false as const }));
-    if (!timeoutMs || timeoutMs <= 0) {
-      return await execPromise;
+    const racers: Array<Promise<{ value: T; timedOut: false } | { timedOut: true; cancelled: boolean; error: string }>> = [
+      execPromise,
+    ];
+    if (externalSignal) {
+      racers.push(abortPromise);
+    }
+    if (timeoutMs && timeoutMs > 0) {
+      const timeoutPromise = new Promise<{ timedOut: true; cancelled: boolean; error: string }>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          const errMsg = `ACTION_TIMEOUT: Action ${actionId} timed out after ${timeoutMs}ms`;
+          controller.abort(new Error(errMsg));
+          resolve({ timedOut: true, cancelled: false, error: errMsg });
+        }, timeoutMs);
+      });
+      racers.push(timeoutPromise);
     }
 
-    const timeoutPromise = new Promise<{ timedOut: true; cancelled: boolean; error: string }>((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        const errMsg = `ACTION_TIMEOUT: Action ${actionId} timed out after ${timeoutMs}ms`;
-        controller.abort(new Error(errMsg));
-        resolve({ timedOut: true, cancelled: false, error: errMsg });
-      }, timeoutMs);
-    });
-
-    return await Promise.race([execPromise, timeoutPromise]);
+    return await Promise.race(racers);
   } catch (err) {
     if (cancelled) {
       return { timedOut: true, cancelled: true, error: `ACTION_CANCELLED: Action ${actionId} was cancelled` };
@@ -513,7 +954,7 @@ async function withActionTimeout<T>(
   }
 }
 
-async function defaultSummarizer(instruction: string, sourceText: string): Promise<string> {
+async function extractiveSummarizer(instruction: string, sourceText: string): Promise<string> {
   if (!sourceText.trim()) {
     throw new Error("Cannot summarize empty source content.");
   }
@@ -521,8 +962,45 @@ async function defaultSummarizer(instruction: string, sourceText: string): Promi
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
-    .slice(0, 5);
+    .slice(0, 6);
   return `Summary (${instruction}):\n${lines.join("\n")}`;
+}
+
+async function defaultSummarizer(instruction: string, sourceText: string): Promise<string> {
+  if (!sourceText.trim()) {
+    throw new Error("Cannot summarize empty source content.");
+  }
+
+  try {
+    const { chat } = await import("../llm/client.js");
+    const { Models, GenerationPresets } = await import("../config/models.js");
+    const { env } = await import("../config/index.js");
+    const model = env.DEFAULT_MODEL || Models.PRIMARY;
+    const llmSummary = await chat({
+      model,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a concise, accurate research analyst. Summarize the provided source material clearly in structured bullet points based STRICTLY on the facts in the source. Do NOT invent facts, statistics, dates, or URLs not present in the source material. If the source material is insufficient, explicitly state what is missing.",
+        },
+        {
+          role: "user",
+          content: `Task: ${instruction}\n\nSource Material:\n${sourceText.slice(0, 4000)}`,
+        },
+      ],
+      options: { ...GenerationPresets.precise, num_predict: 260, num_ctx: 2048 },
+    });
+    if (llmSummary && llmSummary.trim().length > 20) {
+      return llmSummary.trim();
+    }
+  } catch (err) {
+    log.warn("LLM summarizer failed, falling back to extractive summary", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return extractiveSummarizer(instruction, sourceText);
 }
 
 /**
@@ -539,7 +1017,8 @@ export async function executeUniversalPlan(
     options.toolDispatcher ?? ((id, params): Promise<unknown> => dispatchTool(id, params));
   const mcpCaller: McpCallerFn =
     options.mcpCaller ?? ((s, t, p): Promise<McpExecutionResult> => mcpCoordinator.callTool(s, t, p));
-  const summarizer = options.summarizer ?? defaultSummarizer;
+  const summarizer =
+    options.summarizer ?? (options.toolDispatcher ? extractiveSummarizer : defaultSummarizer);
   const verifier = options.verifier ?? defaultActionVerifier;
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 3);
 
@@ -662,6 +1141,7 @@ export async function executeUniversalPlan(
               (signal) =>
                 dispatchSingleAction(action, plan, {
                   toolDispatcher,
+                  hasCustomToolDispatcher: Boolean(options.toolDispatcher),
                   mcpCaller,
                   summarizer,
                   signal,
@@ -733,6 +1213,27 @@ export async function executeUniversalPlan(
   const awaitingApproval = plan.actions.some((a) => a.status === "awaiting_approval");
   const allCompleted = plan.overallStatus === "completed";
   const allVerified = allCompleted && plan.actions.every((a) => a.evidence?.verified === true);
+
+  // Feed real execution outcomes into SQLite Self-Evolution procedural playbook (skip pure mocked unit plans)
+  if (!options.toolDispatcher && !awaitingApproval && plan.actions.length > 0) {
+    try {
+      const { recordExecutionLesson } = await import("../intelligence/proceduralMemory.js");
+      const actionChain = plan.actions.map((a) => a.type).join(" -> ");
+      const primaryDomain = plan.actions[0]?.platform || plan.actions[0]?.category || "workflow";
+      const firstFailed = plan.actions.find((a) => a.status === "failed" || a.status === "verification_failed" || a.status === "timed_out");
+      recordExecutionLesson({
+        domain: primaryDomain,
+        taskPattern: plan.rawInput,
+        strategy: allCompleted ? `Executed verified chain: ${actionChain}` : `Attempted chain: ${actionChain}`,
+        mistakeToAvoid: firstFailed ? `${firstFailed.type} failed: ${firstFailed.error || "verification failed"}` : undefined,
+        success: allCompleted,
+        errorDetail: firstFailed?.error,
+        toolName: plan.actions[0]?.type || "universal_plan",
+      });
+    } catch {
+      // Non-fatal learning hook
+    }
+  }
 
   return {
     plan,

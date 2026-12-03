@@ -468,8 +468,10 @@ async function generateContentForDesktopApp(prompt: string, state: GraphState, t
     : "";
 
   const appLabel = resolveWriteAppWindowHint(targetApp);
-  const formattingRule =
-    targetApp === "vscode" || targetApp === "notepad++" || targetApp === "sublime"
+  const isHtmlRequest = /\b(html|webpage|web\s*page|website\s*page)\b/i.test(prompt);
+  const formattingRule = isHtmlRequest
+    ? `Output ONLY valid, complete, standalone HTML code starting with <!DOCTYPE html> and ending with </html>. Do NOT wrap in markdown code fences (\`\`\`), and do NOT include step-by-step instructions like "1. Open Notepad".`
+    : targetApp === "vscode" || targetApp === "notepad++" || targetApp === "sublime"
       ? `Output clean plain text or source code ready to paste directly inside ${appLabel}. Avoid unnecessary conversational chatter.`
       : `Use clean line breaks and '-' bullet points where helpful so it pastes cleanly inside ${appLabel}.`;
 
@@ -499,7 +501,7 @@ async function ensureAppReadyAndWrite(
   targetApp: string,
   content: string,
   preferNewTabIfBusy = true
-): Promise<{ success: boolean; title?: string; error?: string }> {
+): Promise<{ success: boolean; title?: string; error?: string; partialSuccess?: boolean; verified?: boolean; typedChars?: number; warning?: string }> {
   const { focusDesktopWindow, writeToDesktopApp } = await import("../tools/laptop/desktopControl.js");
   const windowHint = resolveWriteAppWindowHint(targetApp);
   const launchTarget = targetApp === "notes" ? "notepad" : targetApp;
@@ -572,6 +574,18 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
           return { ...state, response: feedback, currentStep: "done" };
         }
 
+        if (fastCommand.kind === "open_urls") {
+          const opened: string[] = [];
+          for (const u of fastCommand.urls) {
+            await openUrl(u);
+            opened.push(u);
+          }
+          const feedback = `Opened ${opened.length} browser tabs:\n${opened.map((u) => `• ${u}`).join("\n")}`;
+          state.onToken?.(feedback);
+          addMessage("assistant", feedback, state.channel);
+          return { ...state, response: feedback, currentStep: "done" };
+        }
+
         if (fastCommand.kind === "reminder") {
           let toolId = "reminder.create";
           let params: Record<string, unknown> = {
@@ -608,6 +622,71 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
           const action = fastCommand.action || "play";
           const mediaSubtype = fastCommand.mediaSubtype || "video";
 
+          // ── Direct Control of User's Existing Chrome YouTube Tab (home / pause / close_tab) ──
+          // Never spawns a second browser or searches YouTube for a random video!
+          if (action === "home" || action === "pause" || action === "close_tab") {
+            const { executeDesktopBatch, focusDesktopWindow } = await import("../tools/laptop/desktopControl.js");
+            const focused = await focusDesktopWindow("chrome", "YouTube").catch(() => ({
+              success: false,
+              found: false,
+            }));
+
+            if (!focused?.found) {
+              const noTabMsg =
+                action === "home"
+                  ? "Tumhare Chrome mein abhi koi active YouTube tab nahi mila — agar chaho toh main YouTube home open kar doon."
+                  : "Tumhare Chrome mein abhi koi active YouTube tab open nahi dikha.";
+              state.onToken?.(noTabMsg);
+              addMessage("assistant", noTabMsg, state.channel, { sessionId: state.sessionId });
+              return { ...state, response: noTabMsg, currentStep: "done" };
+            }
+
+            if (action === "home") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 120 } },
+                  { action: "key", params: { Key: "^l" } },
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "type", params: { Text: "https://www.youtube.com" } },
+                  { action: "sleep", params: { SleepMs: 80 } },
+                  { action: "key", params: { Key: "{ENTER}" } },
+                ],
+                "youtube-go-home"
+              );
+              const doneMsg = "✅ Video band karke tumhare usi Chrome YouTube tab ko YouTube Home Page (`https://www.youtube.com`) pe le aaya hoon!";
+              state.onToken?.(doneMsg);
+              addMessage("assistant", doneMsg, state.channel, { sessionId: state.sessionId });
+              return { ...state, response: doneMsg, currentStep: "done" };
+            }
+
+            if (action === "pause") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "k" } },
+                ],
+                "youtube-pause"
+              );
+              const doneMsg = "⏸️ Tumhare Chrome YouTube tab ka video pause kar diya hai.";
+              state.onToken?.(doneMsg);
+              addMessage("assistant", doneMsg, state.channel, { sessionId: state.sessionId });
+              return { ...state, response: doneMsg, currentStep: "done" };
+            }
+
+            // close_tab
+            await executeDesktopBatch(
+              [
+                { action: "sleep", params: { SleepMs: 100 } },
+                { action: "key", params: { Key: "^w" } },
+              ],
+              "youtube-close-tab"
+            );
+            const doneMsg = "✅ Tumhara YouTube video tab close kar diya hai.";
+            state.onToken?.(doneMsg);
+            addMessage("assistant", doneMsg, state.channel, { sessionId: state.sessionId });
+            return { ...state, response: doneMsg, currentStep: "done" };
+          }
+
           // Standalone comment on active target (e.g. "Comment Carry bhai big fan on this video")
           if (action === "comment" && !query) {
             const activeTarget = sessionCtx?.activeTarget;
@@ -625,22 +704,26 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
               return { ...state, response: askMsg, currentStep: "done" };
             }
 
-            setPendingActionApproval(state.channel, {
-              intent: "ACTION_APPROVAL",
-              actionType: "youtube.comment",
-              platform: "youtube",
-              target: activeTarget.url || activeTarget.title || "youtube",
-              targetUrl: activeTarget.url,
-              targetTitle: activeTarget.title,
-              params: { commentText, mediaSubtype },
-              approvalState: "pending",
-              expiresAt: Date.now() + 5 * 60 * 1000,
-              createdAt: Date.now(),
-            });
+            setPendingActionApproval(
+              state.channel,
+              {
+                intent: "ACTION_APPROVAL",
+                actionType: "youtube.comment",
+                platform: "youtube",
+                target: activeTarget.url || activeTarget.title || "youtube",
+                targetUrl: activeTarget.url,
+                targetTitle: activeTarget.title,
+                params: { commentText, mediaSubtype },
+                approvalState: "pending",
+                expiresAt: Date.now() + 5 * 60 * 1000,
+                createdAt: Date.now(),
+              },
+              state.sessionId
+            );
 
-            const approvalMsg = `Prepared comment "${commentText}" on "${activeTarget.title || activeTarget.url}". Reply "yes" or "approve" to publish, or "cancel" to abort.`;
+            const approvalMsg = `⏸️ Prepared comment "${commentText}" on "${activeTarget.title || activeTarget.url}". Reply "yes" or "approve" to publish, or "cancel" to abort.`;
             state.onToken?.(approvalMsg);
-            addMessage("assistant", approvalMsg, state.channel);
+            addMessage("assistant", approvalMsg, state.channel, { sessionId: state.sessionId });
             return {
               ...state,
               response: approvalMsg,
@@ -648,6 +731,40 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
               pendingConfirmation: {
                 toolId: "youtube.comment",
                 params: { commentText, targetUrl: activeTarget.url },
+                reason: "Public YouTube comment requires explicit user approval.",
+              },
+              currentStep: "done",
+            };
+          }
+
+          // Human-in-the-loop safety gate: ALWAYS pause for approval before posting ANY YouTube comment
+          if (fastCommand.comment) {
+            const targetLabel = query || sessionCtx?.activeTarget?.title || sessionCtx?.activeTarget?.url || "YouTube video";
+            setPendingActionApproval(
+              state.channel,
+              {
+                intent: "ACTION_APPROVAL",
+                actionType: "youtube.comment",
+                platform: "youtube",
+                target: targetLabel,
+                targetTitle: targetLabel,
+                params: { commentText: fastCommand.comment, mediaSubtype },
+                approvalState: "pending",
+                expiresAt: Date.now() + 5 * 60 * 1000,
+                createdAt: Date.now(),
+              },
+              state.sessionId
+            );
+            const approvalMsg = `⏸️ I'm ready to post the comment "${fastCommand.comment}" on YouTube for "${targetLabel}". Reply "yes" or "approve" to publish, or "cancel" to abort.`;
+            state.onToken?.(approvalMsg);
+            addMessage("assistant", approvalMsg, state.channel, { sessionId: state.sessionId });
+            return {
+              ...state,
+              response: approvalMsg,
+              requiresConfirmation: true,
+              pendingConfirmation: {
+                toolId: "youtube.comment",
+                params: { query: targetLabel, commentText: fastCommand.comment, mediaSubtype },
                 reason: "Public YouTube comment requires explicit user approval.",
               },
               currentStep: "done",
@@ -988,14 +1105,135 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
             }
 
             const writeRes = await ensureAppReadyAndWrite(fastCommand.app, contentToWrite, true);
-            if (writeRes?.success) {
-              const responseMsg = `✅ Opened **${writeRes.title || appLabel}** and wrote it directly there:\n\n${contentToWrite}`;
+            if (writeRes?.success || (writeRes?.typedChars ?? 0) > 0) {
+              const { setActiveTarget } = await import("../conversation/taskContextStore.js");
+              setActiveTarget(
+                state.channel,
+                {
+                  targetType: "app",
+                  app: fastCommand.app,
+                  title: writeRes.title || appLabel,
+                  verified: writeRes.verified !== false && !writeRes.partialSuccess,
+                  metadata: { lastContent: contentToWrite },
+                },
+                state.sessionId
+              );
+
+              // Auto-save if user requested "... and save it (as ...)" in the same command
+              if (fastCommand.saveAs || fastCommand.autoSave) {
+                const pathMod = await import("path");
+                const osMod = await import("os");
+                const { saveDesktopAppDocument, verifySavedDesktopFile } = await import("../tools/laptop/desktopControl.js");
+                const { writeFileContent } = await import("../tools/laptop/fileSystem.js");
+
+                const isHtml =
+                  /<!doctype\s+html|<html\b/i.test(contentToWrite) ||
+                  /\b(html|webpage|web\s*page)\b/i.test(fastCommand.prompt || fastCommand.raw);
+                const defaultExt = isHtml ? ".html" : ".txt";
+                const rawName = (fastCommand.saveAs || (isHtml ? "creater_capabilities.html" : "creater_note.txt")).trim();
+                const fileName = /\.[a-z0-9]{1,6}$/i.test(rawName) ? rawName : `${rawName}${defaultExt}`;
+                const targetPath = pathMod.isAbsolute(rawName)
+                  ? rawName
+                  : pathMod.join(osMod.homedir(), "Documents", fileName);
+                const windowHint = resolveWriteAppWindowHint(fastCommand.app);
+
+                const saveRes = await saveDesktopAppDocument({
+                  targetApp: windowHint,
+                  filePath: targetPath,
+                  expectedContent: contentToWrite,
+                  overwrite: true,
+                });
+                let diskVerify = verifySavedDesktopFile(targetPath, contentToWrite);
+
+                if (!diskVerify.verified) {
+                  try {
+                    await writeFileContent(targetPath, contentToWrite, false);
+                    diskVerify = verifySavedDesktopFile(targetPath, contentToWrite);
+                  } catch {
+                    // keep original saveRes diagnostics
+                  }
+                }
+
+                if (diskVerify.verified) {
+                  setActiveTarget(
+                    state.channel,
+                    { targetType: "file", app: fastCommand.app, filePath: targetPath, title: fileName, verified: true },
+                    state.sessionId
+                  );
+                  const savedMsg = `✅ Opened **${writeRes.title || appLabel}**, wrote the content directly there, and saved it as **${fileName}** (\`${targetPath}\`) with disk verification.`;
+                  state.onToken?.(savedMsg);
+                  addMessage("assistant", savedMsg, state.channel, { sessionId: state.sessionId });
+                  return { ...state, response: savedMsg, currentStep: "done" };
+                }
+
+                const partialSaveMsg = `⚠️ Opened **${writeRes.title || appLabel}** and wrote the content, but could not verify saving to \`${targetPath}\` (${saveRes.error || diskVerify.error || "save verification failed"}).`;
+                state.onToken?.(partialSaveMsg);
+                addMessage("assistant", partialSaveMsg, state.channel, { sessionId: state.sessionId });
+                return { ...state, response: partialSaveMsg, currentStep: "error" };
+              }
+
+              const responseMsg =
+                writeRes.partialSuccess || writeRes.verified === false
+                  ? `⚠️ Wrote content to **${writeRes.title || appLabel}**, but strict readback verification had a mismatch (${writeRes.warning || "partial match"}):\n\n${contentToWrite}`
+                  : `✅ Opened **${writeRes.title || appLabel}** and wrote it directly there:\n\n${contentToWrite}`;
               state.onToken?.(responseMsg);
-              addMessage("assistant", responseMsg, state.channel);
+              addMessage("assistant", responseMsg, state.channel, { sessionId: state.sessionId });
               return { ...state, response: responseMsg, currentStep: "done" };
             }
 
             const failMsg = `⚠️ Could not focus ${appLabel} to write directly (${writeRes?.error || "window unavailable"}).\n\nHere is the generated content:\n\n${contentToWrite}`;
+            state.onToken?.(failMsg);
+            addMessage("assistant", failMsg, state.channel);
+            return { ...state, response: failMsg, currentStep: "error" };
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel);
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
+        if (fastCommand.kind === "app_save") {
+          try {
+            const pathMod = await import("path");
+            const osMod = await import("os");
+            const { getTaskContext, setActiveTarget } = await import("../conversation/taskContextStore.js");
+            const { saveDesktopAppDocument, verifySavedDesktopFile } = await import("../tools/laptop/desktopControl.js");
+
+            const sessionCtx = getTaskContext(state.channel, state.sessionId);
+            const targetApp = fastCommand.app || sessionCtx?.activeTarget?.app || "notepad";
+            const windowHint = resolveWriteAppWindowHint(targetApp);
+            const rawName = fastCommand.fileName.trim();
+            const fileName = /\.[a-z0-9]{1,6}$/i.test(rawName) ? rawName : `${rawName}.txt`;
+            const targetPath = pathMod.isAbsolute(rawName)
+              ? rawName
+              : pathMod.join(osMod.homedir(), "Documents", fileName);
+            const expectedContent =
+              typeof sessionCtx?.activeTarget?.metadata?.lastContent === "string"
+                ? sessionCtx.activeTarget.metadata.lastContent
+                : undefined;
+
+            const saveRes = await saveDesktopAppDocument({
+              targetApp: windowHint,
+              filePath: targetPath,
+              expectedContent,
+              overwrite: true,
+            });
+            const diskVerify = verifySavedDesktopFile(targetPath, expectedContent);
+
+            if (saveRes.success && diskVerify.verified) {
+              setActiveTarget(
+                state.channel,
+                { targetType: "file", app: targetApp, filePath: targetPath, title: fileName, verified: true },
+                state.sessionId
+              );
+              const okMsg = `✅ Saved **${windowHint}** file to \`${targetPath}\` and verified its contents on disk.`;
+              state.onToken?.(okMsg);
+              addMessage("assistant", okMsg, state.channel);
+              return { ...state, response: okMsg, currentStep: "done" };
+            }
+
+            const failMsg = `❌ Could not save **${windowHint}** to \`${targetPath}\`: ${saveRes.error || diskVerify.error || "save verification failed"}`;
             state.onToken?.(failMsg);
             addMessage("assistant", failMsg, state.channel);
             return { ...state, response: failMsg, currentStep: "error" };
@@ -1111,6 +1349,287 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
           }
         }
 
+        if (fastCommand.kind === "browser_tab_control") {
+          try {
+            const { executeDesktopBatch, focusDesktopBrowserTab } = await import("../tools/laptop/desktopControl.js");
+            const { operation, siteName, homeUrl } = fastCommand;
+
+            const focused = await focusDesktopBrowserTab(siteName, "chrome").catch(() => ({
+              success: false,
+              found: false,
+              tabMatched: false,
+            }));
+
+            if (!focused?.found || (siteName && focused.tabMatched === false)) {
+              const targetDesc = siteName ? `browser mein "${siteName}" ka koi open tab` : "koi open browser window";
+              const noTabMsg = `Tumhare laptop pe abhi ${targetDesc} nahi mila — isliye maine koi doosra tab touch nahi kiya.`;
+              state.onToken?.(noTabMsg);
+              addMessage("assistant", noTabMsg, state.channel, { sessionId: state.sessionId });
+              return { ...state, response: noTabMsg, currentStep: "done" };
+            }
+
+            let doneMsg = "";
+            if (operation === "home") {
+              if (homeUrl) {
+                await executeDesktopBatch(
+                  [
+                    { action: "sleep", params: { SleepMs: 110 } },
+                    { action: "key", params: { Key: "^l" } },
+                    { action: "sleep", params: { SleepMs: 90 } },
+                    { action: "type", params: { Text: homeUrl } },
+                    { action: "sleep", params: { SleepMs: 70 } },
+                    { action: "key", params: { Key: "{ENTER}" } },
+                  ],
+                  `browser-home-${siteName || "tab"}`
+                );
+                doneMsg = `✅ ${siteName || "Website"} ke usi Chrome tab ko seedha Home Page (\`${homeUrl}\`) pe le aaya hoon!`;
+              } else {
+                // Generic active tab without named site: Alt+Home goes to browser home or Alt+Left goes back
+                await executeDesktopBatch(
+                  [
+                    { action: "sleep", params: { SleepMs: 100 } },
+                    { action: "key", params: { Key: "%{HOME}" } },
+                  ],
+                  "browser-home-generic"
+                );
+                doneMsg = "✅ Active Chrome tab ko Home Page pe le gaya hoon.";
+              }
+            } else if (operation === "close_tab") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "^w" } },
+                ],
+                "browser-close-tab"
+              );
+              doneMsg = `✅ ${siteName ? `"${siteName}"` : "Active"} Chrome tab close kar diya hai.`;
+            } else if (operation === "back") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "%{LEFT}" } },
+                ],
+                "browser-back"
+              );
+              doneMsg = `⬅️ ${siteName ? `"${siteName}"` : "Active"} Chrome tab pe back chala gaya hoon.`;
+            } else if (operation === "forward") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "%{RIGHT}" } },
+                ],
+                "browser-forward"
+              );
+              doneMsg = `➡️ ${siteName ? `"${siteName}"` : "Active"} Chrome tab pe forward chala gaya hoon.`;
+            } else if (operation === "refresh") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "^r" } },
+                ],
+                "browser-refresh"
+              );
+              doneMsg = `🔄 ${siteName ? `"${siteName}"` : "Active"} Chrome tab refresh kar diya hai.`;
+            } else if (operation === "next_tab") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "^{TAB}" } },
+                ],
+                "browser-next-tab"
+              );
+              doneMsg = "➡️ Next Chrome tab pe switch kar diya hai.";
+            } else if (operation === "prev_tab") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: "^+{TAB}" } },
+                ],
+                "browser-prev-tab"
+              );
+              doneMsg = "⬅️ Previous Chrome tab pe switch kar diya hai.";
+            } else if (operation === "scroll_down") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 80 } },
+                  { action: "key", params: { Key: "{PGDN}" } },
+                ],
+                "browser-scroll-down"
+              );
+              doneMsg = "⬇️ Page niche scroll kar diya hai.";
+            } else if (operation === "scroll_up") {
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 80 } },
+                  { action: "key", params: { Key: "{PGUP}" } },
+                ],
+                "browser-scroll-up"
+              );
+              doneMsg = "⬆️ Page upar scroll kar diya hai.";
+            } else if (operation === "pause") {
+              const pauseKey = siteName?.toLowerCase() === "youtube" ? "k" : " ";
+              await executeDesktopBatch(
+                [
+                  { action: "sleep", params: { SleepMs: 100 } },
+                  { action: "key", params: { Key: pauseKey } },
+                ],
+                "browser-pause"
+              );
+              doneMsg = `⏸️ ${siteName ? `"${siteName}"` : "Active tab"} pe media pause/toggle kar diya hai.`;
+            }
+
+            state.onToken?.(doneMsg);
+            addMessage("assistant", doneMsg, state.channel, { sessionId: state.sessionId });
+            return { ...state, response: doneMsg, currentStep: "done" };
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel, { sessionId: state.sessionId });
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
+        if (fastCommand.kind === "system_info") {
+          try {
+            const t0 = Date.now();
+            const info = (await dispatchTool("system.info", {})) as Record<string, unknown>;
+            const summary =
+              typeof info === "string"
+                ? info
+                : `💻 **System Status** (${Date.now() - t0}ms):\n${JSON.stringify(info, null, 2)}`;
+            state.onToken?.(summary);
+            addMessage("assistant", summary, state.channel);
+            return { ...state, response: summary, currentStep: "done" };
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel);
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
+        if (fastCommand.kind === "git_status") {
+          try {
+            const t0 = Date.now();
+            const cwd = process.cwd();
+            const repoPath =
+              fastCommand.repoPath ||
+              (/[\\/]src[\\/]web$/i.test(cwd) ? cwd.replace(/[\\/]src[\\/]web$/i, "") : cwd);
+            const gitRes = (await dispatchTool("git.status", { repo_path: repoPath })) as Record<string, unknown>;
+            const summary =
+              typeof gitRes === "string"
+                ? gitRes
+                : `🌿 **Git Status** (\`${repoPath}\`, ${Date.now() - t0}ms):\n${JSON.stringify(gitRes, null, 2)}`;
+            state.onToken?.(summary);
+            addMessage("assistant", summary, state.channel);
+            return { ...state, response: summary, currentStep: "done" };
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel);
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
+        if (fastCommand.kind === "list_files") {
+          try {
+            const t0 = Date.now();
+            const cwd = process.cwd();
+            const targetPath =
+              fastCommand.path ||
+              (/[\\/]src[\\/]web$/i.test(cwd) ? cwd.replace(/[\\/]src[\\/]web$/i, "") : cwd);
+            const listRes = (await dispatchTool("fs.list_directory", { path: targetPath })) as Record<string, unknown>;
+            const summary =
+              typeof listRes === "string"
+                ? listRes
+                : `📁 **Files in \`${targetPath}\`** (${Date.now() - t0}ms):\n${JSON.stringify(listRes, null, 2)}`;
+            state.onToken?.(summary);
+            addMessage("assistant", summary, state.channel);
+            return { ...state, response: summary, currentStep: "done" };
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel);
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
+        if (fastCommand.kind === "multi_dag") {
+          try {
+            const t0 = Date.now();
+            const { tryDeterministicDagPlan } = await import("../workflow/dagPlanner.js");
+            const { resourceLanes } = await import("../runtime/resourceLanes.js");
+            const dagPlan = tryDeterministicDagPlan(fastCommand.raw);
+            if (dagPlan && dagPlan.workflowParams.steps.length > 0) {
+              const cwd = process.cwd();
+              const repoRoot = /[\\/]src[\\/]web$/i.test(cwd) ? cwd.replace(/[\\/]src[\\/]web$/i, "") : cwd;
+              const steps = dagPlan.workflowParams.steps;
+              const resultsById = new Map<string, { name: string; toolId: string; output: string; ms: number }>();
+              const pending = new Set(steps.map((s) => s.id!));
+
+              state.onToken?.(
+                `⚡ Running ${steps.length} tasks via Parallel DAG (${dagPlan.parallelRoots} parallel root(s))...\n`
+              );
+
+              // Topological wave execution: all ready steps in a wave run in TRUE PARALLEL!
+              while (pending.size > 0) {
+                const ready = steps.filter(
+                  (s) =>
+                    pending.has(s.id!) &&
+                    (s.dependsOn ?? []).every((dep) => !pending.has(dep))
+                );
+                if (ready.length === 0) break;
+
+                await Promise.all(
+                  ready.map(async (step) => {
+                    const st0 = Date.now();
+                    const toolId = step.input.toolId || "system.info";
+                    const rawParams = { ...(step.input.params || {}) } as Record<string, unknown>;
+                    delete rawParams.__lane;
+                    if (toolId === "git.status" && !rawParams.repo_path) rawParams.repo_path = repoRoot;
+                    if (toolId === "fs.list_directory" && (!rawParams.path || rawParams.path === ".")) {
+                      rawParams.path = repoRoot;
+                    }
+                    // Interpolate {{steps.<id>.output}} for dependent summary steps
+                    if (typeof rawParams.content === "string") {
+                      rawParams.content = rawParams.content.replace(
+                        /\{\{steps\.([a-zA-Z0-9_-]+)\.output\}\}/g,
+                        (_, sid) => resultsById.get(sid)?.output ?? ""
+                      );
+                    }
+                    const out = await resourceLanes.nativeIo.run(() => dispatchTool(toolId, rawParams));
+                    const outStr =
+                      typeof out === "string"
+                        ? out
+                        : JSON.stringify(out, null, 2).slice(0, 1200);
+                    resultsById.set(step.id!, {
+                      name: step.name,
+                      toolId,
+                      output: outStr,
+                      ms: Date.now() - st0,
+                    });
+                    pending.delete(step.id!);
+                  })
+                );
+              }
+
+              const totalMs = Date.now() - t0;
+              const lines = Array.from(resultsById.entries()).map(
+                ([id, r]) => `### ✅ ${id}: ${r.name} (\`${r.toolId}\`, ${r.ms}ms)\n${r.output.slice(0, 600)}`
+              );
+              const responseMsg = `🚀 **Parallel Multi-Task Completed in ${totalMs}ms** (0 LLM calls):\n\n${lines.join("\n\n")}`;
+              state.onToken?.(responseMsg);
+              addMessage("assistant", responseMsg, state.channel);
+              return { ...state, response: responseMsg, currentStep: "done" };
+            }
+          } catch (err) {
+            const errorMsg = formatErrorForUser(err);
+            state.onToken?.(errorMsg);
+            addMessage("assistant", errorMsg, state.channel);
+            return { ...state, response: errorMsg, currentStep: "error" };
+          }
+        }
+
         if (fastCommand.kind === "social_message" || fastCommand.kind === "browser_act") {
           try {
             const goal =
@@ -1120,13 +1639,50 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
 
             const startUrl = fastCommand.kind === "browser_act" ? fastCommand.targetUrl : undefined;
 
+            // Parse inline key=value pairs for 0-LLM deterministic form autofill (clean single-token keys)
+            const formData: Record<string, string> = {};
+            const kvRe = /\b([a-zA-Z][a-zA-Z0-9_]{1,20})\s*=\s*["']?([^,"';\n]+)["']?/g;
+            let kv: RegExpExecArray | null;
+            while ((kv = kvRe.exec(goal)) !== null) {
+              const k = kv[1]!.trim().toLowerCase();
+              const v = kv[2]!.trim();
+              if (k && v && !["http", "https", "goal", "url"].includes(k)) {
+                formData[k] = v;
+              }
+            }
+
             state.onToken?.(`🌐 Launching Universal Web Operator for goal: "${goal}"...\n`);
             const res = (await dispatchTool("browser.autonomous_act", {
               goal,
               ...(startUrl ? { startUrl } : {}),
-            })) as { summary?: string; details?: string } | undefined;
+              ...(Object.keys(formData).length > 0 ? { formData } : {}),
+            })) as { status?: string; requiresApproval?: boolean; summary?: string; details?: string } | undefined;
 
-            const responseMsg = res?.summary || res?.details || `Processed autonomous action for "${goal}".`;
+            if (res?.status === "AWAITING_APPROVAL" || res?.requiresApproval) {
+              const { setPendingActionApproval } = await import("../conversation/pendingIntentStore.js");
+              setPendingActionApproval(
+                state.channel,
+                {
+                  intent: "ACTION_APPROVAL",
+                  actionType: "browser.autonomous_act",
+                  platform: startUrl || "browser",
+                  target: goal,
+                  targetUrl: startUrl,
+                  params: {
+                    goal,
+                    ...(startUrl ? { startUrl } : {}),
+                    ...(Object.keys(formData).length > 0 ? { formData } : {}),
+                  },
+                  approvalState: "pending",
+                  createdAt: Date.now(),
+                  expiresAt: Date.now() + 5 * 60 * 1000,
+                },
+                state.sessionId
+              );
+            }
+
+            const responseMsg =
+              res?.summary || res?.details || `Processed autonomous action for "${goal}".`;
             state.onToken?.(responseMsg);
             addMessage("assistant", responseMsg, state.channel);
             return { ...state, response: responseMsg, currentStep: "done" };
@@ -1156,7 +1712,16 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
         return { ...state, response: directResponse, currentStep: "done" };
       }
 
-      if (state.intent === IntentEnum.BROWSER_SEARCH) {
+      const rawUserPrompt = lastUserMsg || state.currentInput;
+      const isCompoundOrFileOrSummary =
+        /\b(?:and\s+(?:save|write|summarize|summarise|create|store|list|check)|into\s+[\w./\\-]+|to\s+[\w./\\-]+\.[a-z0-9]{1,6}|then\s+|summary\b|bullet\b|research\b)\b/i.test(
+          rawUserPrompt
+        ) ||
+        /\b(?:read|write|create|save|show|list|check)\b.*(?:\.\.[\\/]|(?:^|\s)[\w.-]+[\\/][\w.-]+\.[a-z0-9]{1,6}\b|\b\.env\b)/i.test(
+          rawUserPrompt
+        );
+
+      if (state.intent === IntentEnum.BROWSER_SEARCH && !isCompoundOrFileOrSummary) {
         const extraction = extractQuery(state.currentInput);
         const query = extraction?.query?.trim();
         if (query) {
@@ -1271,18 +1836,53 @@ export async function laptopAgentNode(state: GraphState): Promise<GraphState> {
         return { ...state, response: successMsg, currentStep: "done" };
       }
 
-      const fallbackMsg = "I couldn't determine a concrete action to execute.";
-      log.info("DIRECT LAUNCH EXECUTED");
-      log.info("TOOL EXECUTION COMPLETE", { tool: "fallback", result: fallbackMsg });
+      // Before giving up, try Universal Execution Engine decomposition (handles file ops, web research, system info, etc.)
+      try {
+        const { decomposeTask } = await import("../orchestration/universalPlan.js");
+        const { executeUniversalPlan } = await import("../orchestration/universalExecutor.js");
+        const { getTaskContext } = await import("../conversation/taskContextStore.js");
+        const activeTarget = getTaskContext(state.channel, state.sessionId)?.activeTarget;
+        const decomposed = decomposeTask(rawUserPrompt, { activeTarget });
+        const hasConcreteAction =
+          decomposed.actions.length > 0 && !decomposed.actions.every((a) => a.type === "task.execute_step");
+        if (hasConcreteAction) {
+          const execRes = await executeUniversalPlan(decomposed, {
+            channel: state.channel,
+            sessionId: state.sessionId,
+          });
+          state.onToken?.(execRes.summary);
+          addMessage("assistant", execRes.summary, state.channel, { sessionId: state.sessionId });
+          return { ...state, response: execRes.summary, currentStep: execRes.success ? "done" : "error" };
+        }
+      } catch (planErr) {
+        log.warn("Universal plan fallback in laptopAgent failed", {
+          error: planErr instanceof Error ? planErr.message : String(planErr),
+        });
+      }
+
+      // Delegate to unified n8n-style ToolsAgent (native Ollama tools + clarification + recovery) instead of dead-ending
+      const { runToolsAgent } = await import("../agents/toolsAgent.js");
+      log.info("Delegating unmatched execution request to ToolsAgent", { rawUserPrompt });
+      const toolsRes = await runToolsAgent({
+        input: rawUserPrompt,
+        channel: state.channel,
+        sessionId: state.sessionId,
+        model: state.selectedModel,
+        onToken: state.onToken,
+      });
       if (IS_RUNTIME_DEBUG) {
-        log.info("EXECUTION COMPLETED", {
+        log.info("EXECUTION COMPLETED (ToolsAgent)", {
           intent: state.intent,
-          source: state.executionSource,
+          iterations: toolsRes.iterations,
+          toolsUsed: toolsRes.toolsUsed.length,
           executionMs: Date.now() - startTimestamp,
         });
       }
-      addMessage("assistant", fallbackMsg, state.channel);
-      return { ...state, response: fallbackMsg, currentStep: "done" };
+      return {
+        ...state,
+        response: toolsRes.response,
+        currentStep: toolsRes.success || toolsRes.awaitingApproval ? "done" : "error",
+      };
     } catch (err) {
       if (IS_RUNTIME_DEBUG) {
         log.info("EXECUTION FAILURE DETECTED", {

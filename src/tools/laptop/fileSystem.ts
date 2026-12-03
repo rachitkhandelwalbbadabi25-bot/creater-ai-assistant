@@ -118,6 +118,8 @@ export interface FileInfo {
 
 export async function listDirectory(dirPath: string, pattern?: string): Promise<FileInfo[]> {
   const fullPath = resolve(dirPath);
+  const safety = validateFileOp("read", fullPath);
+  if (!safety.allowed) throw new SafetyError(`Directory listing blocked: ${safety.reason}`);
   if (!existsSync(fullPath)) throw new ToolError("fs.list_directory", `Directory not found: ${fullPath}`);
 
   const entries = await readdir(fullPath, { withFileTypes: true });
@@ -142,6 +144,8 @@ export async function listDirectory(dirPath: string, pattern?: string): Promise<
 
 export async function searchFiles(query: string, baseDir = "."): Promise<FileInfo[]> {
   const fullBase = resolve(baseDir);
+  const safety = validateFileOp("read", fullBase);
+  if (!safety.allowed) throw new SafetyError(`File search blocked: ${safety.reason}`);
   if (!existsSync(fullBase)) throw new ToolError("fs.search_files", `Base directory not found: ${fullBase}`);
 
   const results: FileInfo[] = [];

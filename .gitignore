@@ -6,17 +6,29 @@ node_modules/
 dist/
 .tsbuildinfo
 
-# Data & runtime
+# Data & runtime (private user data, DBs, browser profiles, screenshots)
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/vectors/
-src/web/data/*.db
-src/web/data/*.db-wal
-src/web/data/*.db-shm
+data/checkpoints/
+data/intelligence/
+data/state.json
+src/web/data/
 .creater-chrome-profile/
 src/web/.creater-chrome-profile/
-logs/*.log
+logs/
+*.log
+
+# Local scratch, notes & temporary test artifacts
+scratch/
+src/scratch/
+temp_test/
+my_tests/
+notes/
+benchmark/
+creater_doc_*.txt
+structure.txt
 
 # Environment (NEVER commit real secrets)
 .env

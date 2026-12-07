@@ -23,6 +23,12 @@ Creater is a **deeply personal AI assistant** that runs entirely on your machine
 
 ---
 
+## 🎬 Demo
+
+> *Add a 60-second demo video or GIF here showing Creater AI running end-to-end (memory recall + MCP/browser/OS task execution).*
+
+---
+
 ## 🏗️ Architecture
 
 ```
@@ -63,9 +69,10 @@ User Input (TUI / Telegram / Voice)
 - [Bun](https://bun.sh) >= 1.1.0
 - [Ollama](https://ollama.ai) running locally
 
-### 1. Install Dependencies
+### 1. Install Dependencies & Configure Environment
 ```bash
 bun install
+cp .env.example .env
 ```
 
 ### 2. Pull Required Models
@@ -87,6 +94,9 @@ bun run dev
 
 # Or start the TUI directly
 bun run tui
+
+# Or start the Web UI
+bun run web:dev
 ```
 
 ---
@@ -94,21 +104,37 @@ bun run tui
 ## 📁 Project Structure
 
 ```
-src/
-├── index.ts                    # Main entry — bootstrap sequence
-├── config/                     # Configuration, models, tool registry
-├── llm/                        # Ollama client, model router, prompts
-├── memory/                     # 3-tier memory + vector store + RAG
-├── emotion/                    # Hybrid emotion detection + learning
-├── graph/                      # Multi-agent system (supervisor + agents)
-├── tools/                      # Laptop control (shell, fs, browser, git)
-├── proactive/                  # Scheduled briefings, alerts, check-ins
-├── voice/                      # Speech-to-text (Whisper) + TTS (Piper)
-├── skills/                     # Self-evolving skill system
-├── tui/                        # Terminal UI (Ink + React)
-├── bot/                        # Telegram bot (Grammy)
-├── web/                        # Web dashboard (future)
-└── utils/                      # Logger, errors, helpers, context builder
+creater-ai-assistant/
+├── src/
+│   ├── index.ts                # Main entry — bootstrap sequence
+│   ├── runtime/                # Runtime lifecycle & startup orchestration
+│   ├── config/                 # Configuration, models, tool registry
+│   ├── conversation/           # Intent detection, context & response rendering
+│   ├── llm/                    # Ollama client, model router, prompts
+│   ├── memory/                 # 3-tier memory (short/mid/long) + vector store + RAG
+│   ├── graph/                  # Multi-agent graph & graph context
+│   ├── agents/                 # Planner, executor & verifier agents
+│   ├── orchestrator/           # Agent & task orchestration
+│   ├── mcp/                    # Model Context Protocol integrations (OS, FS, Browser)
+│   ├── cua/                    # Computer-Use Agent (browser & desktop automation)
+│   ├── tools/                  # Laptop control (shell, fs, browser, git)
+│   ├── workflow/               # Multi-step workflow engine
+│   ├── scheduler/              # Cron & background job scheduling
+│   ├── proactive/              # Briefings, alerts & check-ins
+│   ├── emotion/                # Hybrid emotion detection + learning
+│   ├── intelligence/           # Experience tracking & adaptive behavior
+│   ├── skills/                 # Self-evolving skill system
+│   ├── voice/                  # Speech-to-text (Whisper) + TTS (Piper)
+│   ├── tui/                    # Terminal UI (Ink + React)
+│   ├── web/                    # Web dashboard UI
+│   ├── bot/                    # Telegram bot (Grammy)
+│   ├── resilience/             # Retries, fallbacks & fault tolerance
+│   ├── observability/          # Execution logging & tracing
+│   ├── monitoring/             # Runtime health & diagnostics
+│   ├── validation/             # Schema & safety validation
+│   └── utils/                  # Logger, errors, helpers, context builder
+├── tests/                      # Automated test suite
+└── docs/                       # Architecture, roadmap & phase validation reports
 ```
 
 ---
@@ -120,7 +146,10 @@ src/
 | `bun run dev` | Start with hot reload |
 | `bun run start` | Production start |
 | `bun run tui` | Launch terminal UI |
+| `bun run web:dev` | Launch web dashboard in dev mode |
+| `bun run build` | Build production bundle |
 | `bun run test` | Run tests |
+| `bun run lint` | Run ESLint on `src/` |
 | `bun run typecheck` | TypeScript type checking |
 | `bun run docker:up` | Start Ollama via Docker |
 

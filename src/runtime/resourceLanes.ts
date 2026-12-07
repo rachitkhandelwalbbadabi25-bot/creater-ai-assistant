@@ -24,6 +24,13 @@ interface PriorityWaiter {
   seq: number;
   label: string;
   grant: () => void;
+  reject: (err: Error) => void;
+}
+
+function createQueueAbortError(label: string): Error {
+  const err = new Error(`Ollama queued request aborted: ${label}`);
+  err.name = "AbortError";
+  return err;
 }
 
 /**
@@ -48,18 +55,44 @@ export class OllamaPriorityQueue {
   public async run<T>(
     priority: OllamaPriority,
     label: string,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    signal?: AbortSignal
   ): Promise<{ value: T; queueWaitMs: number }> {
+    if (signal?.aborted) {
+      throw createQueueAbortError(label);
+    }
+
     const queuedAt = Date.now();
 
     if (this.busy) {
-      await new Promise<void>((resolve) => {
-        this.waiters.push({
+      await new Promise<void>((resolve, reject) => {
+        const waiter: PriorityWaiter = {
           priority: PRIORITY_RANK[priority] ?? 1,
           seq: ++this.seq,
           label,
-          grant: resolve,
-        });
+          grant: () => {
+            if (signal) signal.removeEventListener("abort", onAbort);
+            resolve();
+          },
+          reject: (err: Error) => {
+            if (signal) signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        };
+
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx !== -1) {
+            this.waiters.splice(idx, 1);
+          }
+          reject(createQueueAbortError(label));
+        };
+
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        this.waiters.push(waiter);
         // Sort by priority asc, then FIFO seq asc
         this.waiters.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.seq - b.seq));
       });
@@ -70,6 +103,9 @@ export class OllamaPriorityQueue {
     const queueWaitMs = Date.now() - queuedAt;
 
     try {
+      if (signal?.aborted) {
+        throw createQueueAbortError(label);
+      }
       const value = await fn();
       return { value, queueWaitMs };
     } finally {

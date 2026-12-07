@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo, useSyncExternalStore } from "react";
-import { Send, User, Bot, Sparkles, Loader2, RefreshCw } from "lucide-react";
+import { Send, User, Bot, Sparkles, Loader2, RefreshCw, Mic, MicOff, Volume2, VolumeX } from "lucide-react";
 import { cn } from "@/lib/utils";
 import dayjs from "dayjs";
 import ProactiveBar from "@/components/ProactiveBar";
@@ -41,8 +41,55 @@ export default function ChatInterface({
   const [statusText, setStatusText] = useState("Thinking...");
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
   const [sessionId, setSessionId] = useState<string>("default");
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [isListeningVoice, setIsListeningVoice] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
   
   const isSubmittingRef = useRef(false);
+  const recognitionRef = useRef<any>(null);
+  const voiceModeRef = useRef(false);
+  const autoSpeakRef = useRef(true);
+
+  useEffect(() => {
+    voiceModeRef.current = voiceMode;
+  }, [voiceMode]);
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+  }, [autoSpeak]);
+
+  const stopWebSpeech = () => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  };
+
+  const speakWebReply = (rawText: string, onDone?: () => void) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window) || !autoSpeakRef.current) {
+      onDone?.();
+      return;
+    }
+    const clean = rawText
+      .replace(/```[\s\S]*?```/g, " Code screen par dikha diya hai. ")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/[`*_#~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 480);
+
+    if (!clean) {
+      onDone?.();
+      return;
+    }
+    stopWebSpeech();
+    const utterance = new SpeechSynthesisUtterance(clean);
+    utterance.lang = "en-IN";
+    utterance.rate = 1.05;
+    utterance.onend = () => onDone?.();
+    utterance.onerror = () => onDone?.();
+    window.speechSynthesis.speak(utterance);
+  };
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -112,14 +159,15 @@ export default function ChatInterface({
     );
   };
 
-  const handleSend = async () => {
-    if (!input.trim() || isLoading || isSubmittingRef.current) return;
+  const sendMessageText = async (rawText: string, viaVoice = false) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || isLoading || isSubmittingRef.current) return;
     isSubmittingRef.current = true;
     
     const userMsg: ChatMessage = {
       id: generateUniqueId(),
       role: "user",
-      content: input,
+      content: trimmed,
       timestamp: new Date(),
     };
     
@@ -133,7 +181,7 @@ export default function ChatInterface({
 
     // Batch message updates to avoid intermediate layout shifts
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setInput("");
+    if (!viaVoice) setInput("");
     setIsLoading(true);
     setShouldAutoScroll(true);
 
@@ -142,11 +190,16 @@ export default function ChatInterface({
     const t1 = setTimeout(() => setStatusText("Executing..."), 2500);
     const t2 = setTimeout(() => setStatusText("Still working..."), 7500);
 
+    let fullReply = "";
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: input, sessionId }),
+        body: JSON.stringify({
+          message: trimmed,
+          sessionId,
+          channel: viaVoice || voiceModeRef.current ? "voice" : "web",
+        }),
       });
 
       if (!response.ok) {
@@ -160,6 +213,7 @@ export default function ChatInterface({
         const { done, value } = await reader.read();
         if (done) break;
         const chunk = decoder.decode(value);
+        fullReply += chunk;
         handleStreaming(assistantId)(chunk);
       }
     } catch (err) {
@@ -171,6 +225,7 @@ export default function ChatInterface({
       } else if (errMsg.includes("app") || errMsg.includes("Unable to open")) {
         friendlyError = "Unable to open requested app.";
       }
+      fullReply = friendlyError;
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantId
@@ -183,7 +238,75 @@ export default function ChatInterface({
       clearTimeout(t2);
       isSubmittingRef.current = false;
       setIsLoading(false);
+
+      if ((viaVoice || voiceModeRef.current) && fullReply) {
+        speakWebReply(fullReply, () => {
+          if (voiceModeRef.current) {
+            startVoiceRecognition();
+          }
+        });
+      }
     }
+  };
+
+  const startVoiceRecognition = () => {
+    if (typeof window === "undefined" || isSubmittingRef.current) return;
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      alert("Speech Recognition is not supported in this browser. Try Chrome or Edge.");
+      setVoiceMode(false);
+      return;
+    }
+
+    stopWebSpeech();
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+
+    const recognition = new SpeechRec();
+    recognition.lang = "en-IN";
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => setIsListeningVoice(true);
+    recognition.onend = () => setIsListeningVoice(false);
+    recognition.onerror = () => setIsListeningVoice(false);
+    recognition.onresult = (event: any) => {
+      const transcript = event.results?.[0]?.[0]?.transcript?.trim() || "";
+      if (!transcript) return;
+      if (/^(?:stop\s+voice|voice\s+off|band\s+kar|exit\s+voice)$/i.test(transcript)) {
+        setVoiceMode(false);
+        stopWebSpeech();
+        return;
+      }
+      void sendMessageText(transcript, true);
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      setIsListeningVoice(false);
+    }
+  };
+
+  const toggleVoiceMode = () => {
+    if (voiceMode) {
+      setVoiceMode(false);
+      setIsListeningVoice(false);
+      stopWebSpeech();
+      try {
+        recognitionRef.current?.stop();
+      } catch {}
+    } else {
+      setVoiceMode(true);
+      startVoiceRecognition();
+    }
+  };
+
+  const handleSend = async () => {
+    await sendMessageText(input, false);
   };
 
   const handleClearHistory = () => {
@@ -289,9 +412,35 @@ export default function ChatInterface({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleSend()}
-              placeholder="Ask me anything..."
+              placeholder={isListeningVoice ? "Listening... Bolo bro!" : "Ask me anything..."}
               className="flex-1 bg-transparent border-none focus:ring-0 text-zinc-200 px-4 py-3 placeholder:text-zinc-600 font-medium"
             />
+            <button
+              type="button"
+              onClick={() => {
+                if (autoSpeak) stopWebSpeech();
+                setAutoSpeak((v) => !v);
+              }}
+              title={autoSpeak ? "Mute voice replies" : "Unmute voice replies"}
+              className="p-3 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-xl transition-all duration-200"
+            >
+              {autoSpeak ? <Volume2 size={18} /> : <VolumeX size={18} />}
+            </button>
+            <button
+              type="button"
+              onClick={toggleVoiceMode}
+              title={voiceMode ? "Stop Voice Mode" : "Start Conversational Voice Mode"}
+              className={cn(
+                "p-3 rounded-xl transition-all duration-200",
+                voiceMode
+                  ? isListeningVoice
+                    ? "bg-emerald-500 text-white animate-pulse shadow-lg shadow-emerald-500/30"
+                    : "bg-purple-600 text-white shadow-lg shadow-purple-500/20"
+                  : "bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
+              )}
+            >
+              {voiceMode ? <Mic size={18} /> : <MicOff size={18} />}
+            </button>
             <button
               onClick={handleSend}
               disabled={isLoading || !input.trim()}

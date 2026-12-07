@@ -1421,8 +1421,14 @@ export function routeFastCommand(input: string): FastCommand | null {
   // Supports full http(s):// URLs (e.g. "open https://httpbin.org/forms/post and fill the form with name=Rachit...")
   const pWebAct = /^(?:(?:ok|okay|now|abhi|ab|bhai|bro|yaar|hey|hello|please|kindly|can\s+you|could\s+you)\s+)*(?:open|go\s+to)\s+(https?:\/\/[^\s]+|[a-z0-9_.-]+)\s+(?:and|aur|then)\s+(.+)$/i;
   const webActMatch = rawTrimmed.match(pWebAct);
+  const isComplexMultiSentenceWorkflow =
+    /[.!?]\s+[A-Z]/.test(rawTrimmed) ||
+    /\b(?:save\s+(?:it|the|a|results?|report|summary)\s+(?:in|to|as|into|under)|compare|synthesiz\w*|multi[- ]?tab|\btabs?\b|verify\s+(?:the\s+)?file)\b/i.test(
+      rawTrimmed
+    );
   if (
     webActMatch &&
+    !isComplexMultiSentenceWorkflow &&
     !["notepad", "calculator", "calc", "paint", "explorer", "cmd", "terminal", "vscode", "code", "youtube"].includes(
       webActMatch[1]!.toLowerCase()
     )
@@ -1444,8 +1450,8 @@ export function routeFastCommand(input: string): FastCommand | null {
   }
 
   // Parallel Multi-Task DAG fast route (0-LLM deterministic compound task splitter!)
-  // e.g. "git status check kar aur mere project folder ki files list kar de"
-  if (!/^https?:\/\//i.test(rawTrimmed)) {
+  // Only intercept short, simple utility chains (<= 25 words, single sentence, native utility tools).
+  if (!/^https?:\/\//i.test(rawTrimmed) && rawTrimmed.split(/\s+/).filter(Boolean).length <= 25) {
     const dagPreview = tryDeterministicDagPlan(rawTrimmed);
     if (dagPreview && dagPreview.workflowParams.steps.length >= 2) {
       return { kind: "multi_dag", raw: input };
@@ -1481,8 +1487,14 @@ export function routeFastCommand(input: string): FastCommand | null {
     return { kind: "list_files", raw: input };
   }
 
-  // Check direct special folder match first on raw or trimmed input
-  const directFolderMatch = resolveSpecialFolder(rawTrimmed);
+  // Check direct special folder match first on raw or trimmed input — ONLY for short desktop folder commands
+  // (never hijack multi-tab browser/documentation/report prompts!)
+  const isDesktopFolderOpenEligible =
+    rawTrimmed.split(/\s+/).filter(Boolean).length <= 12 &&
+    !/\b(?:tab|tabs|browser|page|pages|url|urls|http|https|extract|save|report|documentation|docs?|compare|synthesiz\w*|research)\b/i.test(
+      rawTrimmed
+    );
+  const directFolderMatch = isDesktopFolderOpenEligible ? resolveSpecialFolder(rawTrimmed) : null;
   if (directFolderMatch) {
     return {
       kind: "open_path",
@@ -1562,7 +1574,7 @@ export function routeFastCommand(input: string): FastCommand | null {
   }
 
   // Natural Action Verb & Special Folder Parsing
-  const actionMatch = rawTrimmed.match(ACTION_VERB_REGEX);
+  const actionMatch = isDesktopFolderOpenEligible ? rawTrimmed.match(ACTION_VERB_REGEX) : null;
   if (actionMatch) {
     const target = actionMatch[2]!.trim();
 

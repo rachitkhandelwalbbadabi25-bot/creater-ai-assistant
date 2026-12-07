@@ -93,6 +93,19 @@ Rules:
  */
 export function tryDeterministicDagPlan(userGoal: string): DagPlanResult | null {
   const raw = userGoal.trim();
+  const words = raw.split(/\s+/).filter(Boolean);
+  // Only intercept short, genuinely simple 0-LLM utility chains (<= 25 words, single sentence)
+  if (words.length > 25) return null;
+  if (/\r?\n/.test(raw)) return null;
+  if (/(?:[.!?]\s+[A-Za-z0-9])/.test(raw)) return null;
+  if (
+    /\b(?:compare|comparison|synthesiz\w*|multi[- ]?tab|\btabs?\b|research|report|architecture|project|scaffold|validat\w*|fallback|unavailable|recover\w*|pause|resume|cite|citation|official\s+docs?|parallel|subtasks?|merge|deduplicat\w*|follow[- ]?up|step\s+\d+|reopen|verify)\b/i.test(
+      raw
+    )
+  ) {
+    return null;
+  }
+
   // Split numbered lists or explicit Hinglish/English multi-task conjunctions
   const clauses = raw
     .split(/(?:\s*(?:,|;|\band\b|\baur\b|\bthen\b|\bfir\b|\bphir\b)\s+|\s*\d+\)\s*)/i)
@@ -158,7 +171,7 @@ export function tryDeterministicDagPlan(userGoal: string): DagPlanResult | null 
         priorIds.length > 0
           ? priorIds.map((pid) => `## ${pid}\n{{steps.${pid}.output}}`).join("\n\n")
           : clause;
-      const fileMatch = /([a-z0-9_.-]+\.(?:md|txt|json))/i.exec(clause);
+      const fileMatch = /([a-z0-9_.\-/\\]+\.(?:md|txt|json))/i.exec(clause);
       specs.push({
         id,
         name: "Save Combined Summary",
@@ -174,6 +187,13 @@ export function tryDeterministicDagPlan(userGoal: string): DagPlanResult | null 
   }
 
   if (specs.length < 2) return null;
+
+  // Require at least one known native utility tool so pure browser/research/write chains
+  // flow into runAgentBus -> universalPlan / universalExecutor instead of naive 2-step DAGs.
+  const hasNativeUtility = specs.some(
+    (s) => s.toolId === "git.status" || s.toolId === "system.info" || s.toolId === "fs.list_directory"
+  );
+  if (!hasNativeUtility) return null;
 
   return buildValidatedDagResult(raw, specs, "deterministic");
 }

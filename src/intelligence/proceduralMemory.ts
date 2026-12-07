@@ -265,6 +265,49 @@ export function listLearnedLessons(limit = 20): LearnedLesson[] {
   }
 }
 
+const BARE_DOMAIN_TRIGGERS = new Set([
+  "browser",
+  "web",
+  "workflow",
+  "general",
+  "file",
+  "files",
+  "system",
+  "shell",
+  "search",
+  "code",
+  "task",
+]);
+
+const EPHEMERAL_OR_PLACEHOLDER_PATTERN = /(?:127\.0\.0\.1:\d+|localhost:\d+|<url>)/i;
+const PLACEHOLDER_STRATEGY_PATTERN = /^(?:use tool sequence:|executed verified chain:)/i;
+
+function validatePromotableLesson(lesson: LearnedLesson): { ok: boolean; reason?: string } {
+  const pattern = lesson.taskPattern.trim();
+  const strategy = lesson.strategy.trim();
+  const combined = `${pattern} ${strategy} ${lesson.mistakeToAvoid}`;
+
+  if (EPHEMERAL_OR_PLACEHOLDER_PATTERN.test(combined)) {
+    return {
+      ok: false,
+      reason: "Lesson references ephemeral localhost port or unresolved <url> placeholder.",
+    };
+  }
+  if (PLACEHOLDER_STRATEGY_PATTERN.test(strategy)) {
+    return {
+      ok: false,
+      reason: "Lesson strategy is a non-actionable placeholder summary.",
+    };
+  }
+  if (pattern.length < 12 || BARE_DOMAIN_TRIGGERS.has(pattern.toLowerCase())) {
+    return {
+      ok: false,
+      reason: "Lesson task pattern is too short or generic to promote safely as a skill trigger.",
+    };
+  }
+  return { ok: true };
+}
+
 export function getSkillPromotionCandidates(limit = 5): LearnedLesson[] {
   try {
     ensureLessonsTable();
@@ -275,8 +318,11 @@ export function getSkillPromotionCandidates(limit = 5): LearnedLesson[] {
          ORDER BY success_count DESC, updated_at DESC
          LIMIT ?`
       )
-      .all(limit) as LessonRow[];
-    return (rows || []).map(rowToLesson);
+      .all(limit * 3) as LessonRow[];
+    return (rows || [])
+      .map(rowToLesson)
+      .filter((lesson) => validatePromotableLesson(lesson).ok)
+      .slice(0, limit);
   } catch {
     return [];
   }
@@ -295,9 +341,16 @@ export async function promoteLessonToSkill(
       return { success: false, error: `Lesson "${lessonId}" not found.` };
     }
     const lesson = rowToLesson(row);
+    const check = validatePromotableLesson(lesson);
+    if (!check.ok) {
+      log.info("Skipped promoting unsafe/generic learned lesson", { lessonId, reason: check.reason });
+      return { success: false, error: check.reason };
+    }
+
     const skillName = `learned_${lesson.domain}_${lesson.id.slice(-5)}`.replace(/[^a-z0-9_-]/gi, "_");
     const description = `Auto-evolved skill from ${lesson.successCount} verified run(s): ${lesson.strategy}`;
-    const triggers = JSON.stringify([lesson.taskPattern, lesson.domain]);
+    // Never register bare lesson.domain ("browser", "web", "workflow") as a trigger
+    const triggers = JSON.stringify([lesson.taskPattern]);
     const steps = JSON.stringify([lesson.strategy]);
 
     db.prepare(

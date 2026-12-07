@@ -17,6 +17,7 @@ import gradient from "gradient-string";
 import figlet from "figlet";
 import dayjs from "dayjs";
 import { voiceEvents } from "@voice/wakeWord.js";
+import { voiceSession, type VoiceSessionState } from "@voice/voiceSession.js";
 import { SetupWizard } from "./wizard.js";
 import { getSetting } from "@config/settings.js";
 
@@ -76,6 +77,8 @@ function CreaterApp() {
   const isSubmittingRef = useRef(false);
   const [isListening, setIsListening] = useState(false);
   const [isProcessingSpeech, setIsProcessingSpeech] = useState(false);
+  const [isSpeakingVoice, setIsSpeakingVoice] = useState(false);
+  const [voiceModeLabel, setVoiceModeLabel] = useState<string | null>(null);
   const [listeningTimeLeft, setListeningTimeLeft] = useState(15);
   const [stats, setStats] = useState<AppStats>({
     messageCount: 0,
@@ -122,15 +125,25 @@ function CreaterApp() {
     }
 
     if (trimmed.toLowerCase().startsWith("/voice ")) {
-      const state = trimmed.split(" ")[1];
+      const state = trimmed.split(" ")[1]?.toLowerCase();
       if (state === "on") {
-        import("@voice/wakeWord.js").then(m => m.startWakeWordDetection(() => {}));
-        setMessages(prev => [...prev, { role: "assistant", content: "🎙️ Voice detection started.", timestamp: new Date() }]);
+        void voiceSession.start().then((res) => {
+          setVoiceModeLabel(res.mode === "wake" ? "Wake Word" : "Hands-Free");
+          setMessages(prev => [...prev, { role: "assistant", content: res.message, timestamp: new Date() }]);
+        });
       } else if (state === "off") {
-        import("@voice/wakeWord.js").then(m => m.stopWakeWordDetection());
-        setMessages(prev => [...prev, { role: "assistant", content: "🔇 Voice detection stopped.", timestamp: new Date() }]);
+        voiceSession.stop();
+        setVoiceModeLabel(null);
+        setMessages(prev => [...prev, { role: "assistant", content: "🔇 Voice mode stopped.", timestamp: new Date() }]);
       }
       setInput("");
+      return;
+    }
+
+    if (trimmed.toLowerCase() === "/talk") {
+      setInput("");
+      setMessages(prev => [...prev, { role: "system", content: "🎙️ Listening for one voice command...", timestamp: new Date() }]);
+      void voiceSession.talkOnce();
       return;
     }
 
@@ -284,32 +297,63 @@ function CreaterApp() {
     }
   }, [exit]);
 
-  // Listen to voice events
+  // Listen to voice session events
   useEffect(() => {
-    const handleTranscribed = (text: string) => {
-      setIsProcessingSpeech(false);
-      handleSubmit(text);
+    const handleState = (nextState: VoiceSessionState) => {
+      setIsListening(nextState === "listening");
+      setIsProcessingSpeech(nextState === "processing");
+      setIsThinking(nextState === "thinking");
+      setIsSpeakingVoice(nextState === "speaking");
+      if (nextState === "idle") {
+        setVoiceModeLabel(null);
+      }
     };
-    
+
+    const handleUserTranscript = (text: string) => {
+      setMessages((prev) => [...prev, { role: "user", content: `🎙️ ${text}`, timestamp: new Date() }]);
+    };
+
+    const handleAssistantReply = (reply: string) => {
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: reply,
+          timestamp: new Date(),
+        },
+      ]);
+      setStats(getAppStats());
+    };
+
     const handleWake = () => { setIsListening(true); setIsProcessingSpeech(false); };
-    const handleIdle = () => { setIsListening(false); setIsProcessingSpeech(false); };
+    const handleIdle = () => { setIsListening(false); setIsProcessingSpeech(false); setIsSpeakingVoice(false); };
     const handleProcessing = () => { setIsListening(false); setIsProcessingSpeech(true); };
 
+    voiceEvents.on("state", handleState);
+    voiceEvents.on("user_transcript", handleUserTranscript);
+    voiceEvents.on("assistant_reply", handleAssistantReply);
     voiceEvents.on("wake", handleWake);
     voiceEvents.on("idle", handleIdle);
     voiceEvents.on("processing_speech", handleProcessing);
-    voiceEvents.on("transcribed", handleTranscribed);
-    
+
     return () => {
+      voiceEvents.off("state", handleState);
+      voiceEvents.off("user_transcript", handleUserTranscript);
+      voiceEvents.off("assistant_reply", handleAssistantReply);
       voiceEvents.off("wake", handleWake);
       voiceEvents.off("idle", handleIdle);
       voiceEvents.off("processing_speech", handleProcessing);
-      voiceEvents.off("transcribed", handleTranscribed);
     };
-  }, [handleSubmit]);
+  }, []);
 
   useInput((input, key) => {
-    if (key.ctrl && input === "c") exit();
+    if (key.ctrl && input === "c") {
+      voiceSession.stop();
+      exit();
+    }
+    if (key.ctrl && input === "v") {
+      void voiceSession.talkOnce();
+    }
   });
 
   return (
@@ -380,6 +424,13 @@ function CreaterApp() {
             </Text>
           </Box>
         )}
+        {isSpeakingVoice && (
+          <Box marginLeft={1}>
+            <Text color="cyanBright" bold>
+              🔊 Speaking reply...
+            </Text>
+          </Box>
+        )}
       </Box>
 
       {/* ─── Input Area ───────────────────────────────────────────────────── */}
@@ -389,11 +440,13 @@ function CreaterApp() {
           value={input} 
           onChange={setInput} 
           onSubmit={handleSubmit} 
-          placeholder={isListening ? "Speak now..." : "Type something here..."}
+          placeholder={isListening ? "Speak now..." : "Type or use /voice on, /talk (Ctrl+V)..."}
         />
       </Box>
       <Box>
-        <Text color="gray" dimColor>Press Ctrl+C to Exit</Text>
+        <Text color="gray" dimColor>
+          Ctrl+C: Exit | Ctrl+V or /talk: Speak once | /voice on|off: Continuous voice{voiceModeLabel ? ` [${voiceModeLabel}]` : ""}
+        </Text>
       </Box>
     </Box>
   );

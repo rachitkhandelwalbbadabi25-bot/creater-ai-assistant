@@ -6,6 +6,7 @@ import { detectComplexity } from "./complexityDetector.js";
 import { agentRegistry } from "./agentRegistry.js";
 import type { AgentSharedContext } from "./agentSharedContext.js";
 import { initWorkflow, setWorkflowStatus, appendStepResult } from "../orchestrator/status.js";
+import { runWithExecutionSignal } from "./universalExecutor.js";
 
 /** Basic message passed to the first agent (Planner) */
 export interface AgentMessage {
@@ -14,6 +15,7 @@ export interface AgentMessage {
   channel?: "tui" | "telegram" | "voice" | "web";
   sessionId?: string;
   onProgress?: (token: string) => void;
+  signal?: AbortSignal;
 }
 
 /** Generic result wrapper for agents */
@@ -44,6 +46,10 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
   setWorkflowStatus(taskId, "running");
 
   try {
+    return await runWithExecutionSignal(message.signal, async () => {
+    if (message.signal?.aborted) {
+      throw new Error("ACTION_CANCELLED: Request aborted before execution.");
+    }
     const start = nowMs();
     // Determine complexity & mode deterministically
     const { mode, complexity } = detectComplexity(message.userGoal);
@@ -57,6 +63,9 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
       onProgress: message.onProgress,
       executionMode,
     };
+    if (message.signal) {
+      (context as any).signal = message.signal;
+    }
 
     // Step 1: Planner Agent
     const planner = agentRegistry["plannerAgent"].agentFn as any;
@@ -75,6 +84,9 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
     );
 
     const runSingleAgent = async (agentName: string) => {
+      if (message.signal?.aborted) {
+        throw new Error(`ACTION_CANCELLED: Aborted before ${agentName}.`);
+      }
       const agentEntry = agentRegistry[agentName];
       if (!agentEntry) return;
       const fn = agentEntry.agentFn as any;
@@ -134,6 +146,7 @@ export async function runAgentBus(message: AgentMessage): Promise<string> {
       status: workflowFailed ? "failed" : "completed",
     });
     return finalResponse;
+    });
   } catch (error) {
     setWorkflowStatus(taskId, "failed");
     throw error;

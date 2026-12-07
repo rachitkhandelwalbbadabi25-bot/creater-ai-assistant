@@ -60,7 +60,12 @@ export async function responseComposer(
 
     if (execution?.universalPlan) {
       const { formatPlanExecutionSummary } = await import("../orchestration/universalPlan.js");
-      const planSummary = formatPlanExecutionSummary(execution.universalPlan);
+      let planSummary = formatPlanExecutionSummary(execution.universalPlan);
+      const verifierIssues: string[] = Array.isArray(verifier?.issues) ? verifier.issues : [];
+      const hardIssues = verifierIssues.filter((i) => !i.startsWith("Constraint notice:"));
+      if (hardIssues.length > 0 && !planSummary.includes(hardIssues[0]!)) {
+        planSummary += `\n\nVerification Issues:\n${hardIssues.map((i) => `- ${i}`).join("\n")}`;
+      }
       log.info("[RESPONSE_COMPOSER] returning deterministic universalPlan summary");
       return {
         result: planSummary,
@@ -119,6 +124,7 @@ export async function responseComposer(
             repeat_penalty: 1.1,
             num_ctx: 2048,
           } as any,
+          ...((context as any).signal ? { signal: (context as any).signal } : {}),
         } as any,
         // Forward tokens live to streaming UI & log first token timing once
         (token) => {

@@ -1,5 +1,7 @@
 // src/agents/verifierAgent.ts
 
+import * as fs from "fs";
+import * as path from "path";
 import { nowMs, logPerf } from "@utils/perf.js";
 import { createLogger } from "@utils/logger.js";
 import type { AgentSharedContext } from "../orchestration/agentSharedContext.js";
@@ -31,10 +33,46 @@ export async function verifierAgent(context: AgentSharedContext): Promise<AgentR
     const issues = actions
       .filter((a) => a.status !== "completed" || !a.evidence?.verified)
       .map((a) => `${a.type} (${a.status}): ${a.evidence?.reason || a.error || "not verified"}`);
+
+    // Re-check saved files on disk to prevent fabricated completion
+    for (const action of actions) {
+      if (
+        action.status === "completed" &&
+        (action.type === "fs.write_document" || action.type === "fs.write_file")
+      ) {
+        const filePath = String(
+          (action.result as { filePath?: string } | undefined)?.filePath ||
+            action.params.path ||
+            ""
+        );
+        if (filePath) {
+          const resolved = path.resolve(filePath);
+          if (!fs.existsSync(resolved)) {
+            issues.push(`${action.type}: Saved file missing on disk (${resolved}).`);
+          } else {
+            const stat = fs.statSync(resolved);
+            if (stat.size === 0) {
+              issues.push(`${action.type}: Saved file is empty (0 bytes) at ${resolved}.`);
+            }
+          }
+        }
+      }
+    }
+
+    const constraintAudit = execResult.universalPlan.sharedContext?.metadata?.constraintAudit as
+      | { warnings?: string[] }
+      | undefined;
+    if (constraintAudit?.warnings?.length) {
+      for (const w of constraintAudit.warnings) {
+        issues.push(`Constraint notice: ${w}`);
+      }
+    }
+
     const allCompleted = actions.length > 0 && actions.every((a) => a.status === "completed");
-    const allVerified = allCompleted && actions.every((a) => a.evidence?.verified === true);
+    const hasHardFailures = issues.some((i) => !i.startsWith("Constraint notice:"));
+    const allVerified = allCompleted && !hasHardFailures && actions.every((a) => a.evidence?.verified === true);
     const output: VerifierOutput = {
-      success: allCompleted,
+      success: allCompleted && !hasHardFailures,
       verified: allVerified,
       confidence: allVerified ? 0.98 : allCompleted ? 0.7 : 0.25,
       issues,

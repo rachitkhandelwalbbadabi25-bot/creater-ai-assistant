@@ -199,6 +199,20 @@ const HEAVY_TOOL_LOADERS: Record<string, () => Promise<ToolHandler>> = {
     const browserTools = await import("./laptop/browser.js");
     return (params) => browserTools.extractText(params.url as string);
   },
+  "browser.multi_tab_extract": async () => {
+    const browserTools = await import("./laptop/browser.js");
+    return (params) => {
+      const rawUrls = Array.isArray(params.urls)
+        ? params.urls.map((u) => String(u).trim()).filter(Boolean)
+        : typeof params.url === "string" && params.url.trim()
+          ? [params.url.trim()]
+          : [];
+      return browserTools.multiTabExtract(rawUrls, {
+        concurrency: typeof params.concurrency === "number" ? params.concurrency : undefined,
+        timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+      });
+    };
+  },
   "browser.screenshot": async () => {
     const browserTools = await import("./laptop/browser.js");
     return (params) => browserTools.takeScreenshot(params.url as string, (params.savePath as string | undefined) || `./screenshot_${Date.now()}.png`);

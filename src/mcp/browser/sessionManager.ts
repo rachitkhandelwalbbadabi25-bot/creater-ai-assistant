@@ -4,6 +4,22 @@ import { Page, BrowserContext } from 'playwright';
 import { v4 as uuidv4 } from 'uuid';
 import { resourceLanes } from '../../runtime/resourceLanes.js';
 
+export interface MultiTabExtractItem {
+  tabId: string;
+  requestedUrl: string;
+  finalUrl: string;
+  title: string;
+  textSnippet: string;
+  headings: string[];
+  ok: boolean;
+  error?: string;
+}
+
+export interface MultiTabExtractResult {
+  tabsOpened: number;
+  results: MultiTabExtractItem[];
+}
+
 class BrowserSessionManager {
   private tabs: Map<string, { context: BrowserContext; page: Page; isCDP?: boolean; keepOpen?: boolean }> = new Map();
   private idleTimer: NodeJS.Timeout | null = null;
@@ -113,6 +129,131 @@ class BrowserSessionManager {
         await this.closeTab(activeTabId).catch(() => {});
       }
     }
+  }
+
+  /**
+   * Opens N isolated Playwright tabs (preferCDP: false, keepOpen: false), navigates and extracts
+   * title, headings, and clean text concurrently via per-tab BrowserLanes, and closes temporary tabs cleanly.
+   */
+  async openAndExtractTabs(
+    urls: string[],
+    options?: { concurrency?: number; timeoutMs?: number }
+  ): Promise<MultiTabExtractResult> {
+    const cleanedUrls: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of urls || []) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleanedUrls.push(trimmed);
+    }
+
+    if (cleanedUrls.length === 0) {
+      return { tabsOpened: 0, results: [] };
+    }
+
+    const concurrency = Math.max(1, Math.min(6, options?.concurrency ?? 3));
+    const timeoutMs = Math.max(3000, options?.timeoutMs ?? 15000);
+    const results: MultiTabExtractItem[] = new Array(cleanedUrls.length);
+    let tabsOpened = 0;
+    let nextIndex = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= cleanedUrls.length) break;
+        const requestedUrl = cleanedUrls[idx]!;
+        let tabId = '';
+
+        try {
+          tabId = await this.openTab({ preferCDP: false, keepOpen: false });
+          tabsOpened++;
+
+          const extracted = await resourceLanes.browser.run(tabId, async () => {
+            const page = this.getPage(tabId);
+            if (!page) {
+              throw new Error(`No active browser page for tab: ${tabId}`);
+            }
+
+            await page.goto(requestedUrl, {
+              waitUntil: 'domcontentloaded',
+              timeout: timeoutMs,
+            });
+
+            const domData = await page.evaluate(() => {
+              const title = (document.title || '').trim();
+              const headingNodes = Array.from(document.querySelectorAll('h1, h2, h3'));
+              const headingSet = new Set<string>();
+              const headings: string[] = [];
+              for (const node of headingNodes) {
+                const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!text || text.length > 140) continue;
+                const key = text.toLowerCase();
+                if (headingSet.has(key)) continue;
+                headingSet.add(key);
+                headings.push(text);
+                if (headings.length >= 12) break;
+              }
+
+              const mainEl =
+                document.querySelector('main') ||
+                document.querySelector('article') ||
+                document.querySelector('[role="main"]') ||
+                document.body;
+              const rawText = (mainEl as HTMLElement | null)?.innerText || document.body?.innerText || '';
+              const textSnippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 3500);
+
+              return { title, headings, textSnippet };
+            });
+
+            const finalUrl = page.url() || requestedUrl;
+            return {
+              tabId,
+              requestedUrl,
+              finalUrl,
+              title: domData.title,
+              textSnippet: domData.textSnippet,
+              headings: domData.headings,
+              ok: true,
+            } satisfies MultiTabExtractItem;
+          });
+
+          results[idx] = extracted ?? {
+            tabId,
+            requestedUrl,
+            finalUrl: requestedUrl,
+            title: '',
+            textSnippet: '',
+            headings: [],
+            ok: false,
+            error: 'Tab lane execution returned null',
+          };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results[idx] = {
+            tabId,
+            requestedUrl,
+            finalUrl: requestedUrl,
+            title: '',
+            textSnippet: '',
+            headings: [],
+            ok: false,
+            error: msg,
+          };
+        } finally {
+          if (tabId) {
+            await this.closeTab(tabId, true).catch(() => {});
+          }
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, cleanedUrls.length) }, () => worker());
+    await Promise.all(workers);
+
+    return { tabsOpened, results };
   }
 
   getPage(tabId: string): Page | undefined {

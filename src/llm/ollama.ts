@@ -328,13 +328,64 @@ function logOllamaFinalStats(chunk: unknown): void {
   });
 }
 
+function createOllamaAbortError(operation: string): Error {
+  const err = new Error(`Ollama ${operation} aborted`);
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === "AbortError" || /abort/i.test(error.message);
+}
+
+async function withAbortAwareRetry<T>(
+  fn: () => Promise<T>,
+  retries: number,
+  delayMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    if (signal?.aborted) {
+      throw createOllamaAbortError("retry");
+    }
+    try {
+      return await fn();
+    } catch (err) {
+      attempt++;
+      if (signal?.aborted || isAbortError(err) || attempt > retries) {
+        throw err;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, delayMs * attempt);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(createOllamaAbortError("retry-wait"));
+        };
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    }
+  }
+}
+
 // Corrected withOllamaLock implementation using 3-level Priority Queue (P0 > P1 > P2)
 async function withOllamaLock<T>(
   operation: string,
   context: Record<string, unknown>,
   task: () => Promise<T>,
-  priority: OllamaPriority = "active"
+  priority: OllamaPriority = "active",
+  signal?: AbortSignal
 ): Promise<T> {
+  if (signal?.aborted) {
+    throw createOllamaAbortError(operation);
+  }
+
   const localReqId = `${operation}-${++operationSeq}`;
   requestId = localReqId;
   if (env.ENABLE_LATENCY_AUDIT) {
@@ -356,51 +407,70 @@ async function withOllamaLock<T>(
   // REQUEST_START log
   if (isDev) log.debug('[REQUEST_START]', { requestId: localReqId, operation, priority, ...context });
 
-  const { value } = await resourceLanes.ollama.run(priority, localReqId, async () => {
-    requestId = localReqId;
-    activeOperations++;
-    startedAt = Date.now();
-
-    log.info("Ollama operation started", {
-      requestId: localReqId,
-      operation,
-      priority,
-      activeOperations,
-      ...context,
-    });
-
-    try {
-      const result = await task();
-
-      if (env.ENABLE_LATENCY_AUDIT) {
-        const map = latencyMap.get(localReqId);
-        if (map) map.generation = Date.now() - startedAt;
-        latencyTracker.report(localReqId, latencyMap.get(localReqId) ?? {});
-        latencyMap.delete(localReqId);
+  const { value } = await resourceLanes.ollama.run(
+    priority,
+    localReqId,
+    async () => {
+      if (signal?.aborted) {
+        throw createOllamaAbortError(operation);
       }
 
-      return result;
-    } catch (error) {
-      const normalized = normalizeOllamaError(error, {
+      requestId = localReqId;
+      activeOperations++;
+      startedAt = Date.now();
+
+      log.info("Ollama operation started", {
         requestId: localReqId,
         operation,
-        durationMs: Date.now() - startedAt,
+        priority,
+        activeOperations,
         ...context,
       });
-      log.error("Ollama operation failed", normalized, {
-        requestId: localReqId,
-        operation,
-        ...getErrorContext(error),
-        ...context,
-      });
-      throw normalized;
-    } finally {
-      if (env.ENABLE_LATENCY_AUDIT) {
-        console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "end", id: MODULE_INSTANCE_ID, requestId: localReqId });
+
+      try {
+        const result = await task();
+
+        if (env.ENABLE_LATENCY_AUDIT) {
+          const map = latencyMap.get(localReqId);
+          if (map) map.generation = Date.now() - startedAt;
+          latencyTracker.report(localReqId, latencyMap.get(localReqId) ?? {});
+          latencyMap.delete(localReqId);
+        }
+
+        return result;
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          log.info("Ollama operation aborted", {
+            requestId: localReqId,
+            operation,
+            durationMs: Date.now() - startedAt,
+          });
+          throw error instanceof Error && error.name === "AbortError"
+            ? error
+            : createOllamaAbortError(operation);
+        }
+        const normalized = normalizeOllamaError(error, {
+          requestId: localReqId,
+          operation,
+          durationMs: Date.now() - startedAt,
+          ...context,
+        });
+        log.error("Ollama operation failed", normalized, {
+          requestId: localReqId,
+          operation,
+          ...getErrorContext(error),
+          ...context,
+        });
+        throw normalized;
+      } finally {
+        if (env.ENABLE_LATENCY_AUDIT) {
+          console.log("[MODULE_INSTANCE]", { file: "ollama.ts", event: "end", id: MODULE_INSTANCE_ID, requestId: localReqId });
+        }
+        activeOperations = Math.max(0, activeOperations - 1);
       }
-      activeOperations = Math.max(0, activeOperations - 1);
-    }
-  });
+    },
+    signal
+  );
 
   return value;
 }
@@ -532,6 +602,7 @@ export interface ChatWithToolsOptions {
   messages: ChatMessage[];
   tools: ToolSchemaDefinition[];
   options?: Partial<GenerationOptions>;
+  signal?: AbortSignal;
 }
 
 export interface ChatWithToolsResult {
@@ -588,6 +659,9 @@ function extractFallbackToolCallsFromContent(
 }
 
 export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: OllamaPriority }): Promise<ChatWithToolsResult> {
+  if (opts.signal?.aborted) {
+    throw createOllamaAbortError("chatWithTools");
+  }
   cancelOllamaWarmup("chatWithTools request started");
   await ensureModel(opts.model);
 
@@ -598,7 +672,7 @@ export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: Ol
     "chatWithTools",
     { model: opts.model, messageCount: opts.messages.length, toolCount: opts.tools.length },
     async () => {
-      const response = await withRetry(
+      const response = await withAbortAwareRetry(
         async () => {
           const result = await withTimeout(
             client.chat({
@@ -607,6 +681,7 @@ export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: Ol
               tools: opts.tools,
               options: runtimeOptions,
               keep_alive: env.OLLAMA_KEEP_ALIVE,
+              signal: opts.signal,
               stream: false,
             } as any),
             env.OLLAMA_TIMEOUT_MS,
@@ -622,7 +697,8 @@ export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: Ol
           };
         },
         2,
-        800
+        800,
+        opts.signal
       );
 
       const content = (response.message?.content ?? "").trim();
@@ -661,7 +737,9 @@ export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: Ol
         toolCalls,
         finishReason: toolCalls.length > 0 ? "tool_calls" : "stop",
       };
-    }
+    },
+    opts.priority ?? "active",
+    opts.signal
   );
 }
 
@@ -671,10 +749,14 @@ export interface ChatOptions {
   options?: Partial<GenerationOptions>;
   format?: StructuredOutputFormat;
   priority?: OllamaPriority;
+  signal?: AbortSignal;
   stream?: false;
 }
 
 export async function chat(opts: ChatOptions): Promise<string> {
+  if (opts.signal?.aborted) {
+    throw createOllamaAbortError("chat");
+  }
   cancelOllamaWarmup("chat request started");
   await ensureModel(opts.model);
 
@@ -693,7 +775,7 @@ export async function chat(opts: ChatOptions): Promise<string> {
     "chat",
     { model: opts.model, messageCount: opts.messages.length, format: formatKind },
     async () => {
-      const response = await withRetry(
+      const response = await withAbortAwareRetry(
         async () => {
           log.info("Chat inference started", {
             model: opts.model,
@@ -728,6 +810,7 @@ export async function chat(opts: ChatOptions): Promise<string> {
               options: runtimeOptions,
               format: opts.format,
               keep_alive: env.OLLAMA_KEEP_ALIVE,
+              signal: opts.signal,
               stream: false,
             } as any),
             env.OLLAMA_TIMEOUT_MS,
@@ -742,7 +825,8 @@ export async function chat(opts: ChatOptions): Promise<string> {
           return result as unknown as ChatResponse;
         },
         2,
-        1000
+        1000,
+        opts.signal
       );
 
       const content = response.message?.content ?? "";
@@ -768,13 +852,17 @@ export async function chat(opts: ChatOptions): Promise<string> {
 
       return content.trim();
     },
-    opts.priority ?? "active"
+    opts.priority ?? "active",
+    opts.signal
   );
 }
 export async function chatStream(
   opts: Omit<ChatOptions, "stream">,
   onToken: (token: string) => void
 ): Promise<string> {
+  if (opts.signal?.aborted) {
+    throw createOllamaAbortError("chatStream");
+  }
   cancelOllamaWarmup("chat stream request started");
   await ensureModel(opts.model);
 
@@ -812,11 +900,22 @@ export async function chatStream(
           options: runtimeOptions,
           format: opts.format,
           keep_alive: env.OLLAMA_KEEP_ALIVE,
+          signal: opts.signal,
           stream: true,
         } as any),
         env.OLLAMA_TIMEOUT_MS,
         `Chat stream connection with ${opts.model}`
-      )) as AsyncIterable<ChatResponse>;
+      )) as AsyncIterable<ChatResponse> & { abort?: () => void };
+
+      const onStreamAbort = () => {
+        try {
+          stream.abort?.();
+        } catch {
+          // ignore abort errors
+        }
+      };
+      opts.signal?.addEventListener("abort", onStreamAbort, { once: true });
+
       if (env.ENABLE_LATENCY_AUDIT) {
         console.log("[STREAM_OBJECT_MS]", Math.round(performance.now() - t0));
       }
@@ -830,6 +929,10 @@ export async function chatStream(
       let firstTokenRecorded = false;
       try {
         for await (const chunk of stream as AsyncIterable<ChatResponse>) {
+          if (opts.signal?.aborted) {
+            stream.abort?.();
+            throw createOllamaAbortError("chatStream");
+          }
           const token = chunk.message?.content ?? "";
           full += token;
           if (!firstTokenRecorded && token.length > 0) {
@@ -853,6 +956,9 @@ export async function chatStream(
           }
         }
       } catch (error) {
+        if (opts.signal?.aborted || isAbortError(error)) {
+          throw createOllamaAbortError("chatStream");
+        }
         if (isRunnerCrashError(error)) {
           await captureRunnerCrashDiagnostics({
             payloadChars: JSON.stringify(opts.messages).length,
@@ -867,6 +973,7 @@ export async function chatStream(
           stream: true,
         });
       } finally {
+        opts.signal?.removeEventListener("abort", onStreamAbort);
         log.info("Stream ended", {
           model: opts.model,
           stream: true,
@@ -882,7 +989,8 @@ export async function chatStream(
 
       return full.trim();
     },
-    opts.priority ?? "interactive"
+    opts.priority ?? "interactive",
+    opts.signal
   );
 }
 

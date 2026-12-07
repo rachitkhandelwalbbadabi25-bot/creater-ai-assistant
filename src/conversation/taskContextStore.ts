@@ -4,14 +4,22 @@
 // execution plans per (channel:sessionId) without leaking across sessions.
 // ════════════════════════════════════════════════════════════════════════════════
 
+import * as path from "path";
 import { createLogger } from "@utils/logger.js";
 import type { PlannedAction, SharedTargetContext, UniversalExecutionPlan } from "../orchestration/universalPlan.js";
 
 const log = createLogger("conversation/taskContextStore");
 
+export interface RecentFileEntry {
+  path: string;
+  directory: string;
+  summary?: string;
+}
+
 export interface SessionTaskContext {
   sessionKey: string;
   activeTarget?: SharedTargetContext;
+  recentFiles: RecentFileEntry[];
   lastPlan?: UniversalExecutionPlan;
   completedActions: PlannedAction[];
   pendingActions: PlannedAction[];
@@ -45,14 +53,23 @@ export function setActiveTarget(
   const key = buildSessionKey(channel, sessionId);
   const existing = getTaskContext(channel, sessionId) ?? {
     sessionKey: key,
+    recentFiles: [],
     completedActions: [],
     pendingActions: [],
     failedActions: [],
     updatedAt: Date.now(),
   };
+  const derivedDir =
+    target.directory ||
+    (target.filePath ? path.dirname(target.filePath) : undefined) ||
+    existing.activeTarget?.directory;
   const updated: SessionTaskContext = {
     ...existing,
-    activeTarget: { ...existing.activeTarget, ...target },
+    activeTarget: {
+      ...existing.activeTarget,
+      ...target,
+      ...(derivedDir ? { directory: derivedDir } : {}),
+    },
     updatedAt: Date.now(),
   };
   store.set(key, updated);
@@ -66,11 +83,67 @@ export function recordPlanExecution(
   sessionId?: string
 ): SessionTaskContext {
   const key = buildSessionKey(channel, sessionId);
+  const existing = getTaskContext(channel, sessionId);
+  const recentFiles: RecentFileEntry[] = [...(existing?.recentFiles ?? [])];
+
+  const completedActions = plan.actions.filter((a) => a.status === "completed");
+  for (const action of completedActions) {
+    if (
+      action.type === "fs.write_document" ||
+      action.type === "fs.write_file" ||
+      action.type === "fs.read_file"
+    ) {
+      const resObj = action.result && typeof action.result === "object" ? (action.result as Record<string, unknown>) : undefined;
+      const rawFilePath =
+        (typeof resObj?.filePath === "string" && resObj.filePath.trim()) ||
+        (typeof resObj?.path === "string" && resObj.path.trim()) ||
+        (typeof action.params.path === "string" && action.params.path.trim()) ||
+        (typeof action.params.fileName === "string" && action.params.fileName.trim()) ||
+        (typeof action.target === "string" && action.target.trim()) ||
+        "";
+      if (!rawFilePath) continue;
+
+      const normalizedPath = path.resolve(rawFilePath);
+      const directory = path.dirname(normalizedPath);
+      const rawSummary =
+        (typeof resObj?.content === "string" && resObj.content.trim()) ||
+        (typeof action.params.content === "string" && action.params.content.trim()) ||
+        (typeof action.evidence?.observed === "string" && action.evidence.observed.trim()) ||
+        undefined;
+      const summary = rawSummary ? rawSummary.slice(0, 300) : undefined;
+
+      const existingIdx = recentFiles.findIndex((f) => path.resolve(f.path).toLowerCase() === normalizedPath.toLowerCase());
+      if (existingIdx >= 0) {
+        recentFiles.splice(existingIdx, 1);
+      }
+      recentFiles.push({
+        path: normalizedPath,
+        directory,
+        ...(summary ? { summary } : {}),
+      });
+    }
+  }
+
+  const boundedRecentFiles = recentFiles.slice(-10);
+  const lastRecent = boundedRecentFiles[boundedRecentFiles.length - 1];
+  const resolvedDir =
+    plan.sharedContext.directory ||
+    (plan.sharedContext.filePath ? path.dirname(plan.sharedContext.filePath) : undefined) ||
+    (typeof plan.sharedContext.metadata?.directory === "string" ? plan.sharedContext.metadata.directory : undefined) ||
+    lastRecent?.directory ||
+    existing?.activeTarget?.directory;
+
+  const activeTarget: SharedTargetContext = {
+    ...plan.sharedContext,
+    ...(resolvedDir ? { directory: resolvedDir } : {}),
+  };
+
   const updated: SessionTaskContext = {
     sessionKey: key,
-    activeTarget: plan.sharedContext,
+    activeTarget,
+    recentFiles: boundedRecentFiles,
     lastPlan: plan,
-    completedActions: plan.actions.filter((a) => a.status === "completed"),
+    completedActions,
     pendingActions: plan.actions.filter((a) => a.status === "pending" || a.status === "awaiting_approval"),
     failedActions: plan.actions.filter((a) => a.status === "failed" || a.status === "verification_failed"),
     updatedAt: Date.now(),

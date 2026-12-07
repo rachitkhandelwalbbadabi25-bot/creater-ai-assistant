@@ -4,7 +4,8 @@
 
 import { readFile, writeFile, unlink, readdir, stat, mkdir, rename, copyFile as copyFileFs, rm } from "fs/promises";
 import { existsSync } from "fs";
-import { join, resolve, extname, dirname, basename } from "path";
+import { join, resolve, isAbsolute, extname, dirname, basename } from "path";
+import { PROJECT_ROOT } from "@config/index.js";
 import { validateFileOp } from "../safety.js";
 import { SafetyError, ToolError } from "@utils/errorHandler.js";
 import { createLogger } from "@utils/logger.js";
@@ -12,8 +13,28 @@ import { formatBytes } from "@utils/helpers.js";
 
 const log = createLogger("tools/fileSystem");
 
+export interface WriteFileResult {
+  success: true;
+  path: string;
+  bytesWritten: number;
+}
+
+export interface CreateDirectoryResult {
+  success: true;
+  path: string;
+}
+
+/**
+ * Resolves a workspace path anchored to PROJECT_ROOT so relative paths behave
+ * identically whether invoked from repo root, CLI, tests, or Next.js (src/web).
+ */
+export function resolveWorkspacePath(rawPath: string): string {
+  const cleaned = (rawPath || ".").trim();
+  return isAbsolute(cleaned) ? resolve(cleaned) : resolve(PROJECT_ROOT, cleaned);
+}
+
 export async function readFileContent(path: string, encoding: BufferEncoding = "utf-8"): Promise<string> {
-  const fullPath = resolve(path);
+  const fullPath = resolveWorkspacePath(path);
   const safety = validateFileOp("read", fullPath);
   if (!safety.allowed) throw new SafetyError(`Read blocked: ${safety.reason}`);
   if (!existsSync(fullPath)) throw new ToolError("fs.read_file", `File not found: ${fullPath}`);
@@ -22,8 +43,8 @@ export async function readFileContent(path: string, encoding: BufferEncoding = "
   return readFile(fullPath, encoding);
 }
 
-export async function writeFileContent(path: string, content: string, append = false): Promise<void> {
-  const fullPath = resolve(path);
+export async function writeFileContent(path: string, content: string, append = false): Promise<WriteFileResult> {
+  const fullPath = resolveWorkspacePath(path);
   const safety = validateFileOp("write", fullPath);
   if (!safety.allowed) throw new SafetyError(`Write blocked: ${safety.reason}`);
   if (safety.requiresConfirmation) {
@@ -31,7 +52,7 @@ export async function writeFileContent(path: string, content: string, append = f
   }
 
   // Ensure directory exists
-  const dir = join(fullPath, "..");
+  const dir = dirname(fullPath);
   if (!existsSync(dir)) await mkdir(dir, { recursive: true });
 
   log.tool(`Writing: ${fullPath} (append=${append})`);
@@ -41,10 +62,16 @@ export async function writeFileContent(path: string, content: string, append = f
   } else {
     await writeFile(fullPath, content, "utf-8");
   }
+
+  return {
+    success: true,
+    path: fullPath,
+    bytesWritten: Buffer.byteLength(content, "utf-8"),
+  };
 }
 
 export async function deleteFile(path: string): Promise<void> {
-  const fullPath = resolve(path);
+  const fullPath = resolveWorkspacePath(path);
   const safety = validateFileOp("delete", fullPath);
   if (!safety.allowed) throw new SafetyError(`Delete blocked: ${safety.reason}`);
   if (safety.requiresConfirmation) {
@@ -62,18 +89,22 @@ export async function deleteFile(path: string): Promise<void> {
   }
 }
 
-export async function createDirectory(dirPath: string): Promise<void> {
-  const fullPath = resolve(dirPath);
+export async function createDirectory(dirPath: string): Promise<CreateDirectoryResult> {
+  const fullPath = resolveWorkspacePath(dirPath);
   const safety = validateFileOp("write", fullPath);
   if (!safety.allowed) throw new SafetyError(`Directory creation blocked: ${safety.reason}`);
 
   log.tool(`Creating directory: ${fullPath}`);
   await mkdir(fullPath, { recursive: true });
+  return {
+    success: true,
+    path: fullPath,
+  };
 }
 
 export async function moveFile(srcPath: string, destPath: string): Promise<void> {
-  const srcFull = resolve(srcPath);
-  const destFull = resolve(destPath);
+  const srcFull = resolveWorkspacePath(srcPath);
+  const destFull = resolveWorkspacePath(destPath);
 
   const srcSafety = validateFileOp("read", srcFull);
   const destSafety = validateFileOp("write", destFull);
@@ -92,8 +123,8 @@ export async function moveFile(srcPath: string, destPath: string): Promise<void>
 }
 
 export async function copyFile(srcPath: string, destPath: string): Promise<void> {
-  const srcFull = resolve(srcPath);
-  const destFull = resolve(destPath);
+  const srcFull = resolveWorkspacePath(srcPath);
+  const destFull = resolveWorkspacePath(destPath);
 
   const srcSafety = validateFileOp("read", srcFull);
   const destSafety = validateFileOp("write", destFull);
@@ -117,7 +148,7 @@ export interface FileInfo {
 }
 
 export async function listDirectory(dirPath: string, pattern?: string): Promise<FileInfo[]> {
-  const fullPath = resolve(dirPath);
+  const fullPath = resolveWorkspacePath(dirPath);
   const safety = validateFileOp("read", fullPath);
   if (!safety.allowed) throw new SafetyError(`Directory listing blocked: ${safety.reason}`);
   if (!existsSync(fullPath)) throw new ToolError("fs.list_directory", `Directory not found: ${fullPath}`);
@@ -143,7 +174,7 @@ export async function listDirectory(dirPath: string, pattern?: string): Promise<
 }
 
 export async function searchFiles(query: string, baseDir = "."): Promise<FileInfo[]> {
-  const fullBase = resolve(baseDir);
+  const fullBase = resolveWorkspacePath(baseDir);
   const safety = validateFileOp("read", fullBase);
   if (!safety.allowed) throw new SafetyError(`File search blocked: ${safety.reason}`);
   if (!existsSync(fullBase)) throw new ToolError("fs.search_files", `Base directory not found: ${fullBase}`);
@@ -184,7 +215,7 @@ export async function getFileMetadata(path: string): Promise<{
   createdMs: number;
   modifiedMs: number;
 }> {
-  const fullPath = resolve(path);
+  const fullPath = resolveWorkspacePath(path);
   if (!existsSync(fullPath)) throw new ToolError("fs.file_metadata", `File/directory not found: ${fullPath}`);
 
   const stats = await stat(fullPath);

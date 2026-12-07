@@ -1,14 +1,64 @@
 import { z } from "zod";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-function getProjectRoot(): string {
+function isProjectRootDir(dir: string): boolean {
+  if (fs.existsSync(path.join(dir, "src", "graph", "supervisor.ts"))) {
+    return true;
+  }
+  const pkgPath = path.join(dir, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
+        name?: string;
+        workspaces?: unknown;
+      };
+      if (pkg?.name === "creater-ai-assistant" || pkg?.name === "creater" || Boolean(pkg?.workspaces)) {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable or malformed package.json
+    }
+  }
+  return false;
+}
+
+function walkUpToProjectRoot(startDir: string): string | null {
+  let current = path.resolve(startDir);
+  for (let i = 0; i < 12; i++) {
+    if (isProjectRootDir(current)) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+export function getProjectRoot(cwdOverride?: string): string {
+  const candidates: string[] = [];
+  if (cwdOverride) {
+    candidates.push(cwdOverride);
+  }
+  candidates.push(process.cwd());
   try {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    return path.resolve(currentDir, "../..");
+    if (currentDir && !currentDir.includes("(rsc)") && !currentDir.includes("webpack")) {
+      candidates.push(currentDir);
+      candidates.push(path.resolve(currentDir, "../.."));
+    }
   } catch {
-    return process.cwd();
+    // Next.js / webpack bundlers may not expose a file:// import.meta.url
   }
+
+  for (const candidate of candidates) {
+    const found = walkUpToProjectRoot(candidate);
+    if (found) return found;
+  }
+
+  return cwdOverride ? path.resolve(cwdOverride) : process.cwd();
 }
 
 export const PROJECT_ROOT = getProjectRoot();

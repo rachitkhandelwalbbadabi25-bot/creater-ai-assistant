@@ -138,8 +138,14 @@ export async function conversationAgentNode(state: GraphState): Promise<GraphSta
     OPTIMIZED_SYSTEM_PROMPT +
     "\n\nYou are having a friendly, natural conversation with the user. Always respond directly to the user's LATEST message concisely (under 90 words unless asked for more). If the user sends a casual remark, check-in, 'just testing', 'nothing', or '???', reply briefly and naturally — NEVER repeat or replay completed file/tool instructions from earlier turns. Maintain your true identity as Creater AI created by Rachit Khandelwal.";
 
+  const voiceDirective =
+    state.channel === "voice"
+      ? "VOICE MODE ACTIVE: Reply naturally like a real person talking out loud (1-3 short, crisp sentences; NO markdown, NO bullet lists, NO emojis, NO code blocks unless explicitly asked)."
+      : "";
+
   const systemContent = [
     conversationalPrompt,
+    voiceDirective,
     turnInfo.promptDirective,
     state.contextBlock,
   ]

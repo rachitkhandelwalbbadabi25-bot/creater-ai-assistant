@@ -12,6 +12,7 @@ import {
   unlinkSync,
 } from "fs";
 import { join, basename, resolve } from "path";
+import { PROJECT_ROOT } from "@config/index.js";
 import { createLogger } from "@utils/logger.js";
 import { db, initDatabase } from "@memory/db.js";
 
@@ -19,6 +20,7 @@ const log = createLogger("skills/manager");
 
 function resolveStorageDir(): string {
   const candidates = [
+    join(PROJECT_ROOT, "src", "skills", "storage"),
     join(process.cwd(), "src", "skills", "storage"),
     join(process.cwd(), "..", "skills", "storage"),
     join(process.cwd(), "..", "..", "src", "skills", "storage"),
@@ -173,6 +175,27 @@ export function getSkillByIdentifier(identifier: string): Skill | null {
   );
 }
 
+const STALE_LOCALHOST_OR_PLACEHOLDER_RE = /(?:127\.0\.0\.1:\d+|localhost:\d+|<url>)/i;
+const PLACEHOLDER_STEP_RE = /^(?:use tool sequence:|executed verified chain:)/i;
+
+function isLearnedSkill(skill: Skill): boolean {
+  return skill.category === "learned" || skill.name.toLowerCase().startsWith("learned_");
+}
+
+function isPlaceholderLearnedSkill(skill: Skill): boolean {
+  if (!skill.steps || skill.steps.length === 0) return true;
+  if (skill.steps.every((step) => PLACEHOLDER_STEP_RE.test(step.trim()))) {
+    return true;
+  }
+  if (isLearnedSkill(skill)) {
+    const combined = `${skill.description} ${skill.steps.join(" ")} ${skill.triggers.join(" ")}`;
+    if (STALE_LOCALHOST_OR_PLACEHOLDER_RE.test(combined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Find a skill that matches the user's message.
  * Supports explicit `/skill <name>`, `run skill <name>`, or trigger phrase matching.
@@ -198,11 +221,35 @@ export function findMatchingSkill(input: string): Skill | null {
   }
 
   // 2. Trigger phrase matching (longest trigger first for specificity)
+  const inputWords = lowerInput.split(/\s+/).filter(Boolean);
   let bestMatch: { skill: Skill; score: number } | null = null;
   for (const skill of skills) {
+    if (isPlaceholderLearnedSkill(skill)) continue;
+    const learned = isLearnedSkill(skill);
+
     for (const rawTrigger of skill.triggers) {
       const trigger = rawTrigger.trim().toLowerCase();
       if (trigger.length < 3) continue;
+
+      if (learned) {
+        // Learned skills must NEVER hijack complex/unrelated prompts via short or single-word triggers.
+        // Only allow full-sentence near-exact matches (>= 12 chars and covering >= 50% of input words).
+        if (trigger.length < 12 || !trigger.includes(" ")) continue;
+        if (STALE_LOCALHOST_OR_PLACEHOLDER_RE.test(trigger)) continue;
+        const triggerWords = trigger.split(/\s+/).filter(Boolean);
+        const coverage = triggerWords.length / Math.max(1, inputWords.length);
+        if (lowerInput === trigger) {
+          return skill;
+        }
+        if (lowerInput.includes(trigger) && coverage >= 0.5) {
+          const score = trigger.length;
+          if (!bestMatch || score > bestMatch.score) {
+            bestMatch = { skill, score };
+          }
+        }
+        continue;
+      }
+
       if (lowerInput === trigger) {
         return skill;
       }

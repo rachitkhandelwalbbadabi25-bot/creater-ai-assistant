@@ -111,8 +111,12 @@ export async function plannerAgent(context: AgentSharedContext & { userGoal: str
   const complexity = estimateComplexity(userGoal);
   log.info('[PLANNER_AGENT_AFTER_COMPLEXITY]', { complexity });
   const requiredAgents = selectAgents(complexity);
-  const activeTarget = getTaskContext(context.channel || "tui", context.sessionId)?.activeTarget;
-  const universalPlan = decomposeTask(userGoal, { activeTarget });
+  const taskContext = getTaskContext(context.channel || "tui", context.sessionId);
+  const universalPlan = decomposeTask(userGoal, {
+    activeTarget: taskContext?.activeTarget,
+    recentFiles: taskContext?.recentFiles,
+    lastPlan: taskContext?.lastPlan,
+  });
   const validation = validateExecutionPlan(universalPlan);
   if (!validation.valid) {
     log.warn("[PLANNER_VALIDATION_WARNINGS]", { errors: validation.errors });

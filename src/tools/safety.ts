@@ -50,6 +50,22 @@ export interface SafetyCheck {
   requiresConfirmation: boolean;
 }
 
+const SHELL_METACHAR_RE = /[;&|`><\r\n]|\$\(/;
+
+const SAFE_LOCAL_VALIDATION_COMMANDS: RegExp[] = [
+  /^bun\s+(?:--version|-v)$/i,
+  /^bun\s+test(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*$/i,
+  /^bun\s+(?:run\s+)?(?:"[^"]+\.(?:ts|tsx|js|mjs|cjs)"|'[^']+\.(?:ts|tsx|js|mjs|cjs)'|[\w./\\:-]+\.(?:ts|tsx|js|mjs|cjs))(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*$/i,
+  /^bunx\s+tsc(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*\s+--noEmit(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*$/i,
+  /^npx\s+(?:--prefix\s+(?:"[^"]+"|'[^']+'|[\w./\\:-]+)\s+)?tsc(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*\s+--noEmit(?:\s+(?:"[^"]+"|'[^']+'|[\w./\\=:-]+))*$/i,
+  /^node\s+(?:--version|-v|--check\s+(?:"[^"]+"|'[^']+'|[\w./\\:-]+))$/i,
+];
+
+function isSafeLocalValidationCommand(cmd: string): boolean {
+  if (SHELL_METACHAR_RE.test(cmd)) return false;
+  return SAFE_LOCAL_VALIDATION_COMMANDS.some((pattern) => pattern.test(cmd));
+}
+
 /**
  * Validate a shell command before execution.
  */
@@ -91,6 +107,16 @@ export function validateCommand(command: string): SafetyCheck {
         requiresConfirmation: true,
       };
     }
+  }
+
+  // Allow non-chained local runtime validation / typecheck commands without confirmation
+  if (isSafeLocalValidationCommand(cmd)) {
+    return {
+      allowed: true,
+      riskLevel: "safe",
+      reason: "Safe local validation/typecheck command",
+      requiresConfirmation: false,
+    };
   }
 
   // Check safety mode

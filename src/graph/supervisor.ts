@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createInitialState, type GraphState } from "./state.js";
 import { taskAgentNode } from "./taskAgent.js";
 import { conversationAgentNode } from "./conversationAgent.js";
@@ -24,6 +25,14 @@ import { getDB, initDatabase } from "@memory/db.js";
 import { listLearnedLessons, getSkillPromotionCandidates } from "../intelligence/proceduralMemory.js";
 
 const log = createLogger("graph/supervisor");
+
+interface SupervisorExecutionContext {
+  depth: number;
+  activeSkills: Set<string>;
+}
+
+const supervisorCtx = new AsyncLocalStorage<SupervisorExecutionContext>();
+const MAX_SUPERVISOR_DEPTH = 4;
 
 // Wrapper to adapt GraphState to plannerAgentNode signature
 async function plannerAgentWrapper(state: GraphState): Promise<GraphState> {
@@ -451,7 +460,11 @@ export async function processMessageStreaming(
   channel: GraphState["channel"] = "tui",
   onToken?: (token: string) => void,
   sessionId?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    return "Request cancelled.";
+  }
   const requestId = `stream-${Date.now()}`;
   console.log("[MODULE_INSTANCE]", { file: "supervisor.ts", event: "start", id: MODULE_INSTANCE_ID, requestId });
   const startTime = nowMs();
@@ -468,6 +481,14 @@ export async function processMessageStreaming(
   if (pendingResolved) {
     logPerf(log, "processMessageStreaming resolved via pending intent", startTime, { channel });
     return pendingResolved;
+  }
+
+  const currentCtx = supervisorCtx.getStore();
+  if ((currentCtx?.depth ?? 0) >= MAX_SUPERVISOR_DEPTH) {
+    const loopErr = "Stopped recursive execution to prevent an infinite loop.";
+    log.warn("[SUPERVISOR_RECURSION_GUARD]", { depth: currentCtx?.depth, input: input.slice(0, 80) });
+    onToken?.(loopErr);
+    return loopErr;
   }
 
   let state: GraphState = createInitialState(input, channel, sessionId);
@@ -504,9 +525,16 @@ export async function processMessageStreaming(
       return deterministicReply;
     }
 
-    const matchedSkill = findMatchingSkill(input);
-    if (matchedSkill) {
-      state = await tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(state));
+    const fastCmd = routeFastCommand(input);
+    const isExplicitSkill = /^(?:\/skill|(?:run|execute|use|trigger)\s+skill)\s+/i.test(input.trim());
+    const matchedSkill = (!fastCmd || isExplicitSkill) ? findMatchingSkill(input) : null;
+    if (matchedSkill && !currentCtx?.activeSkills.has(matchedSkill.name)) {
+      const nextSkills = new Set(currentCtx?.activeSkills ?? []);
+      nextSkills.add(matchedSkill.name);
+      state = await supervisorCtx.run(
+        { depth: (currentCtx?.depth ?? 0) + 1, activeSkills: nextSkills },
+        () => tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(state))
+      );
       state.intent = "skill_execution";
       state.targetAgent = "skillAgent";
       state.currentStep = "done";
@@ -521,7 +549,6 @@ export async function processMessageStreaming(
       return state.response;
     }
 
-    const fastCmd = routeFastCommand(input);
     const compResult = detectComplexity(input);
     if (!fastCmd && compResult.mode === "multi-agent") {
       const multiAgentResponse = await runAgentBus({
@@ -530,6 +557,7 @@ export async function processMessageStreaming(
         channel,
         sessionId,
         onProgress: wrappedOnToken,
+        signal,
       });
       state.response = multiAgentResponse;
       addMessage("user", input, channel, { intent: "multi_agent", sessionId });
@@ -620,6 +648,13 @@ export async function processMessage(
     return pendingResolved;
   }
 
+  const currentCtx = supervisorCtx.getStore();
+  if ((currentCtx?.depth ?? 0) >= MAX_SUPERVISOR_DEPTH) {
+    const loopErr = "Stopped recursive execution to prevent an infinite loop.";
+    log.warn("[SUPERVISOR_RECURSION_GUARD]", { depth: currentCtx?.depth, input: input.slice(0, 80) });
+    return loopErr;
+  }
+
   const trace = tracer.startTrace(`request:${input.slice(0, 40)}`, { requestId, channel });
   return tracer.runWithContext({ traceId: trace.id }, async () => {
     let state: GraphState | undefined;
@@ -648,10 +683,17 @@ export async function processMessage(
         return deterministicReply;
       }
 
-      const matchedSkill = findMatchingSkill(input);
-      if (matchedSkill) {
+      const fastCmd = routeFastCommand(input);
+      const isExplicitSkill = /^(?:\/skill|(?:run|execute|use|trigger)\s+skill)\s+/i.test(input.trim());
+      const matchedSkill = (!fastCmd || isExplicitSkill) ? findMatchingSkill(input) : null;
+      if (matchedSkill && !currentCtx?.activeSkills.has(matchedSkill.name)) {
         const currentState = state;
-        state = await tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(currentState));
+        const nextSkills = new Set(currentCtx?.activeSkills ?? []);
+        nextSkills.add(matchedSkill.name);
+        state = await supervisorCtx.run(
+          { depth: (currentCtx?.depth ?? 0) + 1, activeSkills: nextSkills },
+          () => tracer.trace(`agent:skillAgent`, "agent", () => skillAgentNode(currentState))
+        );
         state.intent = "skill_execution";
         state.targetAgent = "skillAgent";
         state.currentStep = "done";
@@ -660,7 +702,6 @@ export async function processMessage(
         return state.response;
       }
 
-      const fastCmd = routeFastCommand(input);
       const compResult = detectComplexity(input);
       if (!fastCmd && compResult.mode === "multi-agent") {
         const multiAgentResponse = await runAgentBus({ userGoal: input, requestId, channel, sessionId });

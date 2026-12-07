@@ -7,7 +7,13 @@
 import { createLogger } from "@utils/logger.js";
 import { ToolError } from "@utils/errorHandler.js";
 import { executeTool } from "../../agents/toolExecutor.js";
-import { browserSessionManager } from "../../mcp/browser/sessionManager.js";
+import {
+  browserSessionManager,
+  type MultiTabExtractItem,
+  type MultiTabExtractResult,
+} from "../../mcp/browser/sessionManager.js";
+
+export type { MultiTabExtractItem, MultiTabExtractResult };
 import {
   recordBrowserRetry,
   recordBrowserFailure,
@@ -99,6 +105,25 @@ export async function takeScreenshot(url: string, savePath: string): Promise<str
     "browser.takeScreenshot",
     { maxAttempts: 2, baseDelayMs: 500, timeoutMs: 45000 }
   );
+}
+
+export async function multiTabExtract(
+  urls: string[],
+  options?: { concurrency?: number; timeoutMs?: number }
+): Promise<MultiTabExtractResult> {
+  const start = Date.now();
+  log.tool(`Multi-tab extract across ${urls.length} URL(s)`);
+  try {
+    const result = await browserSessionManager.openAndExtractTabs(urls, options);
+    recordBrowserSuccess(Date.now() - start);
+    return result;
+  } catch (err) {
+    recordBrowserFailure();
+    throw new ToolError(
+      "browser.multi_tab_extract",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 }
 
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────

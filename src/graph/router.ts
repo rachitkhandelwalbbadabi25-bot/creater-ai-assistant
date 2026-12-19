@@ -117,7 +117,7 @@ export async function routerNode(state: GraphState): Promise<GraphState> {
       routedIntent = IntentEnum.CONVERSATION;
       rawRoutedIntent = IntentEnum.CONVERSATION;
       if (routeResult.ok) {
-        routeResult.value.agent = "taskAgent";
+        routeResult.value.agent = "conversationAgent";
       }
     }
   }

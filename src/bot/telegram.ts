@@ -2,7 +2,17 @@
 // src/bot/telegram.ts — Telegram bot using Grammy
 // ════════════════════════════════════════════════════════════════════════════════
 
-import { Bot } from "grammy";
+import { Bot, InputFile } from "grammy";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { selectIndianVoice } from "@voice/streamingTts.js";
+import { formatForSpeech } from "@voice/output.js";
+
+const execFileAsync = promisify(execFile);
 import { env, allowedTelegramUsers } from "@config/index.js";
 import { processMessage } from "@graph/supervisor.js";
 import { onBriefingReady } from "@proactive/briefing.js";
@@ -12,6 +22,7 @@ import { AvailableModels, ProviderAvailability, Models } from "@config/models.js
 import { setModelOverride, getModelOverride } from "@llm/router.js";
 import { getAllFacts } from "@memory/longTerm.js";
 import { getGraphStats, getTopNodes } from "@memory/graph.js";
+import { handlePhoneRemoteCommand } from "./remoteControl.js";
 import { createLogger } from "@utils/logger.js";
 
 const log = createLogger("bot/telegram");
@@ -63,6 +74,13 @@ export function startTelegramBot(): void {
       `/briefing — Get your morning briefing now\n` +
       `/models — List all available AI models\n` +
       `/model <name> — Switch AI model (or 'auto' to reset)\n` +
+      `/doctor — Live laptop RAM, apps & health check\n` +
+      `/find <name> — Instant laptop file search\n` +
+      `/windows — List open laptop windows\n` +
+      `/focus <app> — Focus an open window on laptop\n` +
+      `/weather [city] — Live weather\n` +
+      `/apps — Connected Composio apps status\n` +
+      `/skills — List built-in Fabric skills\n` +
       `/help — Show this message`
     );
   });
@@ -246,7 +264,7 @@ export function startTelegramBot(): void {
     }
   });
 
-  // ── Handle all text messages ────────────────────────────────────────────────
+  // ── Handle all text messages (including Phone-to-Laptop remote commands) ────
   bot.on("message:text", async (ctx) => {
     activeChatId = ctx.chat.id;
     const text = ctx.message.text;
@@ -256,8 +274,79 @@ export function startTelegramBot(): void {
     // Show typing indicator
     await ctx.replyWithChatAction("typing");
 
+    const remote = await handlePhoneRemoteCommand(text);
+    if (remote.handled) {
+      await ctx.reply(remote.reply, { parse_mode: "Markdown" });
+      return;
+    }
+
     const response = await processMessage(text, "telegram");
     await ctx.reply(response, { parse_mode: "Markdown" });
+  });
+
+  // ── Handle voice notes (Phone Voice Note -> Laptop Action -> Voice Note Reply) ──
+  bot.on("message:voice", async (ctx) => {
+    activeChatId = ctx.chat.id;
+    await ctx.replyWithChatAction("typing");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "creater-tg-voice-"));
+    try {
+      const file = await ctx.getFile();
+      if (!file.file_path) {
+        await ctx.reply("⚠️ Voice note download nahi ho paya.");
+        return;
+      }
+      const fileUrl = `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const audioRes = await fetch(fileUrl);
+      const oggPath = path.join(tmpDir, "input.ogg");
+      const pcmPath = path.join(tmpDir, "input.pcm");
+      fs.writeFileSync(oggPath, Buffer.from(await audioRes.arrayBuffer()));
+
+      // Decode Telegram OGG/Opus voice note into 16kHz 16-bit mono PCM for local Whisper STT
+      await execFileAsync(
+        "ffmpeg",
+        ["-y", "-i", oggPath, "-ar", "16000", "-ac", "1", "-f", "s16le", pcmPath],
+        { timeout: 15_000, windowsHide: true }
+      );
+      const pcmBuf = fs.readFileSync(pcmPath);
+      const pcmInt16 = new Int16Array(
+        pcmBuf.buffer,
+        pcmBuf.byteOffset,
+        Math.floor(pcmBuf.byteLength / 2)
+      );
+
+      const { transcribeAudio } = await import("@voice/stt.js");
+      const transcript = (await transcribeAudio(pcmInt16))?.trim();
+      if (!transcript) {
+        await ctx.reply("🎙️ Awaaz clear nahi aayi bro, ek baar fir se bol do.");
+        return;
+      }
+
+      const remote = await handlePhoneRemoteCommand(transcript);
+      const replyText = remote.handled ? remote.reply : await processMessage(transcript, "telegram");
+      await ctx.reply(`🎙️ *"${transcript}"*\n\n${replyText}`, { parse_mode: "Markdown" });
+
+      // Synthesize crisp Hinglish voice-note reply via msedge-tts
+      const spoken = formatForSpeech(replyText, 400);
+      if (spoken) {
+        try {
+          const tts = new MsEdgeTTS();
+          await tts.setMetadata(selectIndianVoice(spoken), OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+          const { audioFilePath } = await tts.toFile(tmpDir, spoken);
+          await ctx.replyWithVoice(new InputFile(audioFilePath));
+        } catch (ttsErr) {
+          log.warn("Telegram voice-note TTS reply skipped", { error: String(ttsErr) });
+        }
+      }
+    } catch (err) {
+      log.warn("Telegram voice note handling failed", { error: err instanceof Error ? err.message : String(err) });
+      await ctx.reply("⚠️ Voice note process nahi ho paya — text me bhej do bro.");
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup
+      }
+    }
   });
 
   // ── Register proactive delivery callbacks ───────────────────────────────────

@@ -88,7 +88,7 @@ export default function ProactiveBar({
 
     const scheduleNext = () => {
       if (!mounted) return;
-      timer = setTimeout(poll, 30000);
+      timer = setTimeout(poll, 60000);
     };
 
     const poll = async () => {

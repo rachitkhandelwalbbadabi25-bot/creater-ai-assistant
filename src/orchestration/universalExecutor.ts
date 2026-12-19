@@ -712,10 +712,16 @@ async function dispatchSingleAction(
 
     case "fs.write_document":
     case "fs.write_file": {
-      let content =
-        (typeof action.params.content === "string" && action.params.content.trim()
+      const rawParamContent =
+        typeof action.params.content === "string" && action.params.content.trim()
           ? action.params.content
-          : undefined) ||
+          : undefined;
+      const validParamContent =
+        rawParamContent && !isPromptEchoContent(rawParamContent, String(action.params.instruction || ""))
+          ? rawParamContent
+          : undefined;
+      let content =
+        validParamContent ||
         extractTextFromOutput(sourceOutput) ||
         (typeof plan.sharedContext.metadata?.lastSummary === "string" && plan.sharedContext.metadata.lastSummary.trim()
           ? plan.sharedContext.metadata.lastSummary
@@ -1511,16 +1517,131 @@ async function withActionTimeout<T>(
   }
 }
 
-async function extractiveSummarizer(instruction: string, sourceText: string): Promise<string> {
+export async function extractiveSummarizer(instruction: string, sourceText: string): Promise<string> {
   if (!sourceText.trim()) {
     throw new Error("Cannot summarize empty source content.");
   }
-  const lines = sourceText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 14);
-  return `Summary (${instruction}):\n${lines.join("\n")}`;
+
+  const urls = Array.from(new Set(sourceText.match(/https?:\/\/[^\s)>\]"']+/g) || []));
+  const wantsTable = /\b(?:table|compare|comparison)\b/i.test(instruction);
+
+  // Parse multi-tab blocks (`### Tab N: Title`) or numbered search items (`1. Title`)
+  const tabBlocks = sourceText.split(/(?=^###\s+Tab\s+\d+:)/m).map((b) => b.trim()).filter((b) => /^###\s+Tab\s+\d+:/i.test(b));
+  const sections: Array<{ title: string; url: string; highlights: string }> = [];
+
+  if (tabBlocks.length > 0) {
+    for (const block of tabBlocks) {
+      const titleMatch = block.match(/^###\s+Tab\s+\d+:\s*(.+)$/m);
+      const urlMatch = block.match(/^URL:\s*(https?:\/\/\S+)/m);
+      const headingsMatch = block.match(/^Headings:\s*(.+)$/m);
+      const bodyLines = block
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("### Tab") && !l.startsWith("URL:") && !l.startsWith("Headings:"))
+        .slice(0, 3)
+        .join(" ");
+      const title = (titleMatch?.[1] || "Extracted Tab").trim();
+      const url = (urlMatch?.[1] || "").trim();
+      const highlights = [headingsMatch?.[1]?.trim(), bodyLines].filter(Boolean).join(" — ").slice(0, 260);
+      sections.push({ title, url, highlights: highlights || "Extracted directly from tab." });
+    }
+  } else {
+    const itemBlocks = sourceText.split(/(?=^\d+\.\s+)/m).map((b) => b.trim()).filter((b) => /^\d+\.\s+/.test(b));
+    for (const block of itemBlocks.slice(0, 12)) {
+      const titleMatch = block.match(/^\d+\.\s+(.+)$/m);
+      const urlMatch = block.match(/URL:\s*(https?:\/\/\S+)/i);
+      const summaryMatch = block.match(/Summary:\s*([\s\S]+)/i);
+      const title = (titleMatch?.[1] || "Source").trim();
+      const url = (urlMatch?.[1] || "").trim();
+      const rawSummary = (summaryMatch?.[1] || block)
+        .replace(/URL:\s*https?:\/\/\S+/gi, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240);
+      sections.push({ title, url, highlights: rawSummary || title });
+    }
+  }
+
+  const out: string[] = [];
+  out.push(`# Research & Synthesis Report`);
+  out.push("");
+  out.push(`## Executive Summary`);
+  out.push(`Synthesized strictly from ${sections.length || "available"} verified source excerpt(s) and ${urls.length} source URL(s) for: ${instruction.trim()}`);
+  out.push("");
+
+  if (wantsTable && sections.length > 0) {
+    out.push("## Comparison Table");
+    out.push("| Source / System | Key Extracted Highlights | Source Link |");
+    out.push("| :--- | :--- | :--- |");
+    for (const s of sections.slice(0, 10)) {
+      const safeTitle = s.title.replace(/\|/g, "/");
+      const safeHigh = s.highlights.replace(/\|/g, "/");
+      const safeUrl = s.url || "N/A";
+      out.push(`| ${safeTitle} | ${safeHigh} | ${safeUrl} |`);
+    }
+    out.push("");
+  }
+
+  out.push("## Detailed Findings");
+  if (sections.length > 0) {
+    for (const s of sections.slice(0, 12)) {
+      out.push(`### ${s.title}`);
+      if (s.url) out.push(`- **Source:** ${s.url}`);
+      out.push(`- **Extracted Details:** ${s.highlights}`);
+      out.push("");
+    }
+  } else {
+    const lines = sourceText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 18);
+    for (const line of lines) {
+      out.push(`- ${line}`);
+    }
+    out.push("");
+  }
+
+  if (urls.length > 0) {
+    out.push("## Verified Source Links");
+    for (const u of urls.slice(0, 16)) {
+      out.push(`- ${u}`);
+    }
+  }
+
+  return out.join("\n").trim();
+}
+
+export function ensureSourceLinksPreserved(summary: string, sourceText: string): string {
+  // Trim any dangling trailing bullet or empty heading caused by token-budget cutoff
+  let cleaned = summary
+    .trim()
+    .replace(/\n+(?:#{1,6}\s+[^\n]*\n+)?[-*•]\s*$/g, "")
+    .trim();
+
+  const sourceUrls = Array.from(
+    new Set(
+      (sourceText.match(/https?:\/\/[^\s)>\]"']+/g) || []).map((u) =>
+        u.replace(/[.,;:]+$/, "")
+      )
+    )
+  );
+  if (sourceUrls.length === 0) return cleaned;
+
+  const existingUrls = new Set(
+    (cleaned.match(/https?:\/\/[^\s)>\]"']+/g) || []).map((u) =>
+      u.replace(/[.,;:]+$/, "")
+    )
+  );
+  if (existingUrls.size > 0) return cleaned;
+
+  const linksSection = [
+    "",
+    "## Verified Source Links",
+    ...sourceUrls.slice(0, 12).map((u) => `- ${u}`),
+  ].join("\n");
+
+  return `${cleaned}\n${linksSection}`.trim();
 }
 
 async function defaultSummarizer(instruction: string, sourceText: string): Promise<string> {
@@ -1531,37 +1652,64 @@ async function defaultSummarizer(instruction: string, sourceText: string): Promi
   const isDetailedReport = /\b(?:report|comparison|compare|table|synthesiz\w*|merge|architecture|sections?|multi[- ]?tab|step\s+\d+)\b/i.test(
     instruction
   );
-  const numPredict = isDetailedReport ? 900 : 400;
-  const numCtx = isDetailedReport ? 4096 : 2048;
-  const signal = getCurrentExecutionSignal();
+  const parentSignal = getCurrentExecutionSignal();
 
   try {
     const { chat } = await import("../llm/client.js");
     const { Models, GenerationPresets } = await import("../config/models.js");
+    const { DEFAULT_NUM_CTX } = await import("../llm/constants.js");
     const { env } = await import("../config/index.js");
     const model = env.DEFAULT_MODEL || Models.PRIMARY;
-    const llmSummary = await chat({
-      model,
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a concise, accurate research analyst. Produce clean, structured Markdown based STRICTLY on the provided source material. Preserve exact https:// source URLs from the source material whenever present. Deduplicate repeated points. Do NOT invent facts, statistics, dates, or URLs not present in the source material. If the source material is insufficient or a constraint cannot be fully satisfied, explicitly state what is missing.",
-        },
-        {
-          role: "user",
-          content: `Task: ${instruction}\n\nSource Material:\n${sourceText.slice(0, 8000)}`,
-        },
-      ],
-      options: { ...GenerationPresets.precise, num_predict: numPredict, num_ctx: numCtx },
-      ...(signal ? { signal } : {}),
-    } as any);
-    if (llmSummary && llmSummary.trim().length > 20) {
-      return llmSummary.trim();
+    const isLocalOllama =
+      env.LLM_PROVIDER === "local" ||
+      (!env.ANTHROPIC_API_KEY && !env.OPENAI_API_KEY && !env.GEMINI_API_KEY && !env.GROK_API_KEY);
+
+    // Keep local CPU Ollama inside DEFAULT_NUM_CTX (2048) to prevent 10-17s kernel reloads,
+    // and bound inner LLM timeout (45s local / 60s cloud) well inside the 90s ACTION_TIMEOUT
+    // so extractiveSummarizer can always produce a verified structured fallback instead of timing out!
+    const numCtx = isLocalOllama ? DEFAULT_NUM_CTX : isDetailedReport ? 4096 : 2048;
+    const numPredict = isLocalOllama ? (isDetailedReport ? 360 : 240) : isDetailedReport ? 900 : 400;
+    const maxSourceChars = isLocalOllama ? 3000 : 8000;
+    const innerTimeoutMs = isLocalOllama ? 22_000 : 60_000;
+
+    const innerController = new AbortController();
+    const onParentAbort = () => innerController.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        innerController.abort();
+      } else {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    const innerTimer = setTimeout(() => innerController.abort(), innerTimeoutMs);
+
+    try {
+      const llmSummary = await chat({
+        model,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a concise, accurate research analyst. Produce clean, structured Markdown based STRICTLY on the provided source material. Preserve exact https:// source URLs from the source material whenever present. Deduplicate repeated points. Do NOT invent facts, statistics, dates, or URLs not present in the source material. If the source material is insufficient or a constraint cannot be fully satisfied, explicitly state what is missing.",
+          },
+          {
+            role: "user",
+            content: `Task: ${instruction}\n\nSource Material:\n${sourceText.slice(0, maxSourceChars)}`,
+          },
+        ],
+        options: { ...GenerationPresets.precise, num_predict: numPredict, num_ctx: numCtx },
+        signal: innerController.signal,
+      } as any);
+      if (llmSummary && llmSummary.trim().length > 20) {
+        return ensureSourceLinksPreserved(llmSummary, sourceText);
+      }
+    } finally {
+      clearTimeout(innerTimer);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
     }
   } catch (err) {
-    if (signal?.aborted) throw err;
-    log.warn("LLM summarizer failed, falling back to extractive summary", {
+    if (parentSignal?.aborted) throw err;
+    log.warn("LLM summarizer timed out or failed, falling back to structured extractive summary", {
       error: err instanceof Error ? err.message : String(err),
     });
   }

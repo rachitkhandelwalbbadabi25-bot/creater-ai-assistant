@@ -518,7 +518,7 @@ function isPureConstraintOrFormattingClause(clause: string): boolean {
   if (/^if\s+the\s+(?:application|app|system|runtime)\s+supports?\s+pause/i.test(lower)) return true;
   if (/^if\s+(?:these|the)\s+(?:requirements?|constraints?)\s+conflict/i.test(lower)) return true;
   if (
-    /^(?:keep\s+(?:it|(?:the\s+|this\s+)?(?:report|summary|output|document|response))\s+(?:under|below|within|at\s+most|less\s+than)|do\s+not\s+fabricate|cite\s+every|include\s+(?:a\s+)?(?:comparison\s+table|source\s+links?|citations?|real\s+source|the\s+exact\s+(?:file\s+)?path)|remove\s+duplicate\s+(?:points|lines|entries|sections)|preserve\s+(?:all\s+)?(?:source\s+)?links?|disclose\s+any|be\s+honest\s+about|use\s+at\s+least\b|divide\s+the\s+work\s+into\s+independent|verify\s+that\s+(?:completed\s+steps|every\s+source\s+link|no\s+duplicate|all\s+links?)|tell\s+me\s+whether\s+it\s+is\s+complete)/i.test(
+    /^(?:keep\s+(?:it|(?:the\s+|this\s+)?(?:report|summary|output|document|response))\s+(?:under|below|within|at\s+most|less\s+than)|do\s+not\s+fabricate|cite\s+every|include\s+(?:a\s+)?(?:comparison\s+table|source\s+links?|citations?|real\s+source|the\s+exact\s+(?:file\s+)?path)|remove\s+duplicate\s+(?:points|lines|entries|sections)|preserve\s+(?:all\s+)?(?:source\s+)?links?|disclose\s+any|be\s+honest\s+about|use\s+(?:at\s+least\b|(?:official|authoritative|real|verified)\s+sources?)|divide\s+the\s+work\s+into\s+independent|verify\s+that\s+(?:completed\s+steps|every\s+source\s+link|no\s+duplicate|all\s+links?|the\s+information\s+from\s+each\s+tab)|report\s+(?:the\s+)?(?:total\s+)?elapsed\s+time|tell\s+me\s+whether\s+it\s+is\s+complete)/i.test(
       lower
     )
   ) {
@@ -1766,6 +1766,11 @@ export function decomposeTask(rawInput: string, context: DecomposeContext = {}):
       lastFileActionId
     ) {
       intents.add("file_operation");
+      const prevAction = actions[actions.length - 1];
+      if (prevAction && prevAction.type === "fs.verify_file" && prevAction.targetFromStep === lastFileActionId) {
+        prevAction.params.instruction = `${String(prevAction.params.instruction || "")}; ${clause}`.trim();
+        continue;
+      }
       actions.push(
         makeAction({
           id: actionId,

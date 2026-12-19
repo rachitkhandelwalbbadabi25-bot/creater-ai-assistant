@@ -11,6 +11,15 @@ import { createLogger } from "@utils/logger.js";
 import { validateFileOp } from "../safety.js";
 import { clipboardOp } from "./system.js";
 import { resourceLanes } from "../../runtime/resourceLanes.js";
+import {
+  nativeMoveMouse,
+  nativeClick,
+  nativeTypeText,
+  nativePressKey,
+  nativeGetActiveWindow,
+  nativeFocusWindow,
+  nativeYouTubeComment,
+} from "./nativeWin32.js";
 
 /** Short-lived UIA surface inspection cache (500ms TTL) to avoid redundant OCR/UIA scans */
 let cachedDesktopSurface: { key: string; timestamp: number; value: DesktopBrowserSurface } | null = null;
@@ -420,6 +429,13 @@ export async function runDesktopControlCold<T = DesktopControlResult>(args: stri
   }
 
   const scriptPath = getScriptPath();
+  if (!fs.existsSync(scriptPath)) {
+    return {
+      success: false,
+      status: "FAILED",
+      error: `Desktop control script not found at ${scriptPath}`,
+    } as unknown as T;
+  }
   const actionName = args[0] === "-Action" ? args[1] : undefined;
   const timeoutMs =
     actionName === "writeapp" ? 25000 : actionName === "youtubecomment" ? 30000 : actionName === "inspectbrowser" ? 15000 : 10000;
@@ -494,6 +510,8 @@ async function runDesktopControl<T = DesktopControlResult>(args: string[]): Prom
 
 /** Moves the mouse cursor to absolute desktop coordinates (x, y) */
 export async function moveDesktopMouse(x: number, y: number): Promise<DesktopActionResult> {
+  const native = await nativeMoveMouse(x, y);
+  if (native) return native;
   return runDesktopControl(["-Action", "move", "-X", String(Math.round(x)), "-Y", String(Math.round(y))]);
 }
 
@@ -503,6 +521,8 @@ export async function clickDesktop(
   y: number,
   button: "left" | "right" | "middle" | "double" = "left"
 ): Promise<DesktopActionResult> {
+  const native = await nativeClick(x, y, button);
+  if (native) return native;
   return runDesktopControl([
     "-Action",
     "click",
@@ -517,16 +537,22 @@ export async function clickDesktop(
 
 /** Sends keystroke text to the active desktop window */
 export async function typeDesktopText(text: string): Promise<DesktopActionResult> {
+  const native = await nativeTypeText(text);
+  if (native) return native;
   return runDesktopControl(["-Action", "type", "-Text", text]);
 }
 
 /** Sends a special key (e.g. {ENTER}, {ESC}, {TAB}, ^c, ^v) */
 export async function pressDesktopKey(key: string): Promise<DesktopActionResult> {
+  const native = await nativePressKey(key);
+  if (native) return native;
   return runDesktopControl(["-Action", "key", "-Key", key]);
 }
 
 /** Retrieves the currently focused foreground window */
 export async function getActiveDesktopWindow(): Promise<ActiveWindowInfo> {
+  const native = await nativeGetActiveWindow();
+  if (native) return native;
   return runDesktopControl(["-Action", "getactivewindow"]);
 }
 
@@ -559,6 +585,10 @@ export async function focusDesktopWindow(
   target: string | number,
   siteHint?: string
 ): Promise<{ success: boolean; found: boolean; title?: string; pid?: number; message?: string }> {
+  if (!siteHint) {
+    const native = await nativeFocusWindow(target);
+    if (native) return native;
+  }
   const args = ["-Action", "focuswindow", "-TargetWindow", String(target)];
   if (siteHint) {
     args.push("-SiteHint", siteHint);
@@ -964,6 +994,17 @@ export async function commentOnYouTubeDesktop(
 ): Promise<YouTubeCommentResult> {
   if (options?.approved === false) {
     return evaluateYouTubeCommentLifecycle({ commentText, approved: false });
+  }
+
+  // Prefer pure bun:ffi native Win32 path (zero PowerShell / zero .ps1 spawning)
+  const nativeRes = await nativeYouTubeComment({
+    commentText,
+    siteHint,
+    targetBrowser,
+    approved: options?.approved === true,
+  });
+  if (nativeRes) {
+    return nativeRes;
   }
 
   const b64 = Buffer.from(commentText, "utf8").toString("base64");

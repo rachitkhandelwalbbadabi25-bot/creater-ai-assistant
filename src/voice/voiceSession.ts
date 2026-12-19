@@ -4,6 +4,8 @@
 
 import { createLogger } from "@utils/logger.js";
 import { speak, stopSpeaking, isSpeaking } from "./output.js";
+import { streamingTts } from "./streamingTts.js";
+import { matchWakePhrase } from "./adaptiveVad.js";
 import {
   voiceEvents,
   startWakeWordDetection,
@@ -70,8 +72,17 @@ export class VoiceSessionController {
   constructor(deps: VoiceSessionDeps = {}) {
     this.deps = {
       executeCommand: deps.executeCommand ?? defaultExecuteCommand,
-      speakFn: deps.speakFn ?? ((text: string) => speak(text, { force: true })),
-      stopSpeakFn: deps.stopSpeakFn ?? stopSpeaking,
+      speakFn:
+        deps.speakFn ??
+        (async (text: string) => {
+          await streamingTts.speakStreaming(text);
+        }),
+      stopSpeakFn:
+        deps.stopSpeakFn ??
+        (() => {
+          streamingTts.interrupt();
+          stopSpeaking();
+        }),
       captureFn: deps.captureFn ?? captureAndTranscribeSpeech,
     };
   }
@@ -100,10 +111,16 @@ export class VoiceSessionController {
    * 3. Speak the response aloud.
    */
   async handleUtterance(text: string, options: { allowFollowUp?: boolean } = {}): Promise<string> {
-    const cleaned = text.trim();
+    let cleaned = text.trim();
     if (!cleaned || isNoiseOrHallucination(cleaned)) {
       this.setState(this.mode === "wake" && this.active ? "wake_listening" : "idle");
       return "";
+    }
+
+    // Strip leading keyless wake phrase (e.g. "Hey Creater chrome khol de" -> "chrome khol de")
+    const wakeMatch = matchWakePhrase(cleaned);
+    if (wakeMatch.matched && wakeMatch.command.length >= 2) {
+      cleaned = wakeMatch.command;
     }
 
     if (this.processingTurn) {

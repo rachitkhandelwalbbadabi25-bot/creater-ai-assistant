@@ -1,175 +1,102 @@
-# 🤖 Creater AI Assistant
+# 🤖 Creater AI Assistant (10/10 Phases Complete)
 
-> A local-first, proactive, emotionally intelligent AI assistant with Hinglish support, deep persistent memory, multi-agent orchestration, and full laptop control.
+> A local-first, proactive, emotionally intelligent Personal JARVIS OS with Hinglish support, native `sqlite-vec` memory, parallel self-spawning sub-agents, zero-lag streaming voice, and full Windows control — tuned for **16 GB RAM CPU-only laptops**.
 
 ![Bun](https://img.shields.io/badge/runtime-Bun-f9a8d4?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/lang-TypeScript-3178c6?style=flat-square)
 ![Ollama](https://img.shields.io/badge/LLM-Ollama-white?style=flat-square)
+![sqlite-vec](https://img.shields.io/badge/Vectors-sqlite--vec-00b894?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 ---
 
-## ✨ What is Creater?
+## ✨ Key Capabilities
 
-Creater is a **deeply personal AI assistant** that runs entirely on your machine. He feels like a close, intelligent Indian friend who:
-
-- 🧠 **Remembers everything** — 3-tier memory (short/mid/long-term) + semantic vector search
-- 💛 **Understands your mood** — Hybrid emotion detection (Hinglish keywords + ML)
-- ⚡ **Acts proactively** — Morning briefings, deadline alerts, night check-ins
-- 🖥️ **Controls your laptop** — Shell commands, file ops, browser automation, VS Code, Git
-- 🗣️ **Speaks Hinglish** — Natural Hindi + English mix with Indian cultural context
-- 🔒 **Stays private** — Everything runs locally, no data leaves your machine
-- 🧬 **Evolves over time** — Learns your patterns and auto-generates reusable skills
+- ⚡ **16 GB CPU-Safe Parallel Engine** — RAM-aware `OllamaPriorityQueue` (`OLLAMA_NUM_PARALLEL=2`) + `ramGuard` auto-throttling + `<2 ms` local semantic LLM cache + `<5 ms` Hinglish intent routing.
+- 🤖 **Parallel & Self-Spawning Sub-Agents** — `dynamicSwarm` automatically decomposes compound Hinglish/English requests into parallel specialist workers + strict Zod structured-output validation + isolated **QuickJS WASM Code Sandbox** (`<50 ms`, zero Docker).
+- 🧠 **Native `sqlite-vec` 3-Tier Memory** — Persistent SQLite + native KNN vector search (`vectors.db`) + atomic hot-backup (`VACUUM INTO`) with optional `rclone` sync.
+- 🎙️ **Zero-Lag Voice, Wake Word & Emotion** — Adaptive noise-floor VAD, keyless Hinglish wake-phrase matching (`"Hey Creater ..."`), sentence-by-sentence streaming Indian neural TTS (`msedge-tts` + Piper/SAPI offline fallback), barge-in interrupt, and acoustic voice-emotion analysis.
+- 🖥️ **Visible On-Screen Automation & 16 Power Tools** — Defuddle clean web reader, pure-TS PDF/Word/Excel reader (`unpdf`, `mammoth`, `xlsx`), local spreadsheet Data Analyst, YouTube Hinglish summarizer, Everything (`es.exe`) instant PC search, and Windows visible window focus control.
+- 🎛️ **Live JARVIS Control Panel (`/jarvis`)** — Real-time RAM gauge, `sqlite-vec` & cache telemetry, 1-click Fabric skills, parallel swarm launcher, and browser voice input.
+- 📱 **Phone-to-Laptop Remote Control & 250+ Apps** — Telegram (text + voice-note-to-voice-note!), WhatsApp (`Baileys` with strict sender whitelist), `ntfy` instant push alerts, `chokidar` proactive Downloads watcher, Hinglish Weekly Life & Mood Review, and **Composio MCP** bridge with outbound safety confirmation gate.
 
 ---
 
-## 🎬 Demo
-
-> *Add a 60-second demo video or GIF here showing Creater AI running end-to-end (memory recall + MCP/browser/OS task execution).*
-
----
-
-## 🏗️ Architecture
-
-```
-User Input (TUI / Telegram / Voice)
-        │
-        ▼
-  ┌─────────────┐
-  │   Router     │ ← Intent classification (fast model)
-  │  + Emotion   │ ← Hybrid mood detection
-  │  + Memory    │ ← RAG retrieval (vector + SQLite)
-  └──────┬──────┘
-         │
-    ┌────┴────┐
-    ▼         ▼
-┌──────┐ ┌──────┐ ┌──────┐ ┌──────┐ ┌──────┐
-│Task  │ │Emot. │ │Laptop│ │Proj. │ │Skill │
-│Agent │ │Agent │ │Agent │ │Agent │ │Agent │
-└──┬───┘ └──┬───┘ └──┬───┘ └──┬───┘ └──┬───┘
-   └────────┴────────┴────────┴────────┘
-                     │
-              ┌──────┴──────┐
-              │  Supervisor  │ → Response
-              └─────────────┘
-```
-
-### Model Strategy (Local Optimized)
-| Task Type | Model | Why |
-|-----------|-------|-----|
-| Reasoning & Routing | `qwen2.5-coder:7b` | High reasoning, fast locally |
-| Code & Execution | `qwen2.5-coder:7b` | Code-optimized |
-| Embeddings (memory) | `nomic-embed-text` | Efficient vectors |
-
----
-
-## 🚀 Quick Start
+## 🚀 Quick Start (Windows — 16 GB RAM CPU)
 
 ### Prerequisites
 - [Bun](https://bun.sh) >= 1.1.0
 - [Ollama](https://ollama.ai) running locally
 
 ### 1. Install Dependencies & Configure Environment
-```bash
+```powershell
 bun install
 cp .env.example .env
 ```
 
-### 2. Pull Required Models
-```bash
-ollama pull qwen2.5-coder:7b
+### 2. Pull Lightweight Local Models (~3.1 GB Total)
+```powershell
+ollama pull qwen2.5:3b
+ollama pull qwen2.5:1.5b
 ollama pull nomic-embed-text
 ```
 
-### 3. Run Diagnostic (Recommended)
-Check if your system is ready:
-```bash
+### 3. Run Full System Diagnostic
+```powershell
 bun run diagnostic.ts
 ```
 
-### 4. Run
-```bash
-# Start Creater in terminal
-bun run dev
+### 4. Launch (1-Click Parallel Launcher)
+```powershell
+# Launch TUI with OLLAMA_NUM_PARALLEL=2 & RAM check
+.\start-creater.ps1
 
-# Or start the TUI directly
-bun run tui
+# Launch Live JARVIS Web Dashboard (http://localhost:3000/jarvis)
+.\start-creater.ps1 -Mode web
 
-# Or start the Web UI
-bun run web:dev
+# Launch BOTH TUI + Web Dashboard together
+.\start-creater.ps1 -Mode all
 ```
 
 ---
 
-## 📁 Project Structure
+## 🛠️ 16 Built-In Power Tools (`src/tools/powerTools.ts`)
 
-```
-creater-ai-assistant/
-├── src/
-│   ├── index.ts                # Main entry — bootstrap sequence
-│   ├── runtime/                # Runtime lifecycle & startup orchestration
-│   ├── config/                 # Configuration, models, tool registry
-│   ├── conversation/           # Intent detection, context & response rendering
-│   ├── llm/                    # Ollama client, model router, prompts
-│   ├── memory/                 # 3-tier memory (short/mid/long) + vector store + RAG
-│   ├── graph/                  # Multi-agent graph & graph context
-│   ├── agents/                 # Planner, executor & verifier agents
-│   ├── orchestrator/           # Agent & task orchestration
-│   ├── mcp/                    # Model Context Protocol integrations (OS, FS, Browser)
-│   ├── cua/                    # Computer-Use Agent (browser & desktop automation)
-│   ├── tools/                  # Laptop control (shell, fs, browser, git)
-│   ├── workflow/               # Multi-step workflow engine
-│   ├── scheduler/              # Cron & background job scheduling
-│   ├── proactive/              # Briefings, alerts & check-ins
-│   ├── emotion/                # Hybrid emotion detection + learning
-│   ├── intelligence/           # Experience tracking & adaptive behavior
-│   ├── skills/                 # Self-evolving skill system
-│   ├── voice/                  # Speech-to-text (Whisper) + TTS (Piper)
-│   ├── tui/                    # Terminal UI (Ink + React)
-│   ├── web/                    # Web dashboard UI
-│   ├── bot/                    # Telegram bot (Grammy)
-│   ├── resilience/             # Retries, fallbacks & fault tolerance
-│   ├── observability/          # Execution logging & tracing
-│   ├── monitoring/             # Runtime health & diagnostics
-│   ├── validation/             # Schema & safety validation
-│   └── utils/                  # Logger, errors, helpers, context builder
-├── tests/                      # Automated test suite
-└── docs/                       # Architecture, roadmap & phase validation reports
-```
+| Category | Tools |
+|---|---|
+| **Compute & Swarm** | `run_code_sandbox` (QuickJS WASM), `run_parallel_swarm` (Dynamic Sub-Agents) |
+| **Files & Data** | `read_document` (PDF/DOCX/XLSX/CSV), `analyze_spreadsheet`, `search_pc_files` (`es.exe` / `fast-glob`) |
+| **Web & Apps** | `read_web_page` (Defuddle), `summarize_youtube`, `composio_apps` (250+ apps with safety gate) |
+| **Windows Control** | `list_windows`, `focus_window` |
+| **Proactive & Skills** | `laptop_doctor`, `get_weather` (Open-Meteo), `send_phone_alert` (`ntfy`), `backup_brain`, `weekly_review`, `run_fabric_skill` (10 ready skills) |
+
+---
+
+## 📱 Remote Commands (TUI / Web / Telegram / WhatsApp)
+
+- `/doctor` — Live 16 GB RAM, CPU, open apps, `sqlite-vec` & cache health check
+- `/find <name>` — Instant whole-PC file search
+- `/windows` & `/focus <app>` — List or focus visible Windows apps
+- `/weather [city]` — Live zero-API-key weather
+- `/parallel <task 1> aur <task 2>` — Spawn parallel specialist sub-agents
+- `/sandbox <code>` — Run JS safely in QuickJS WASM sandbox
+- `/skills` & `/fabric <skill> <text>` — Run built-in Fabric skills (`summarize_hinglish`, `analyze_logs`, `create_quiz`, etc.)
+- `/backup` & `/weekly` — Atomic brain backup & Hinglish Weekly Life/Mood Review
+- `/apps` — Check Composio MCP connected apps status
 
 ---
 
 ## 🔧 Available Scripts
 
 | Script | Description |
-|--------|-------------|
-| `bun run dev` | Start with hot reload |
-| `bun run start` | Production start |
-| `bun run tui` | Launch terminal UI |
-| `bun run web:dev` | Launch web dashboard in dev mode |
-| `bun run build` | Build production bundle |
-| `bun run test` | Run tests |
-| `bun run lint` | Run ESLint on `src/` |
-| `bun run typecheck` | TypeScript type checking |
-| `bun run docker:up` | Start Ollama via Docker |
-
----
-
-## 🛡️ Safety
-
-Creater has a multi-layered safety system:
-
-- **Blocked commands** — `rm -rf /`, `format`, fork bombs are always denied
-- **Suspicious patterns** — `sudo`, `chmod 777`, piped curls require confirmation
-- **Permission levels** — Each tool has safe/moderate/sensitive/dangerous rating
-- **Safety modes** — Strict (default), Moderate, Permissive
-- **Protected paths** — System directories, `.ssh`, `.env` are guarded
-
----
-
-## 🤝 Contributing
-
-This is a personal project, but PRs and ideas are welcome!
+|---|---|
+| `.\start-creater.ps1` | 1-click parallel launcher (`-Mode tui \| dev \| web \| all`) |
+| `bun run diagnostic.ts` | Full 12-point system health diagnostic |
+| `bun run dev` | Start backend with hot reload |
+| `bun run tui` | Launch Terminal UI |
+| `bun run web:dev` | Launch Web UI + `/jarvis` Control Panel |
+| `bun run test` | Run automated test suite |
+| `bun run typecheck` | TypeScript type checking (`tsc --noEmit`) |
 
 ---
 

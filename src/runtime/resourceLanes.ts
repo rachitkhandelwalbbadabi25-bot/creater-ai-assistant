@@ -8,6 +8,7 @@
 // ════════════════════════════════════════════════════════════════════════════════
 
 import { createLogger } from "@utils/logger.js";
+import { getAllowedOllamaConcurrency, getRamSnapshot } from "./ramGuard.js";
 
 const log = createLogger("runtime/resourceLanes");
 
@@ -34,22 +35,58 @@ function createQueueAbortError(label: string): Error {
 }
 
 /**
- * 3-Level Priority Mutex for CPU-bound Local Ollama inference.
- * Guarantees 1 active inference at a time (preventing CPU thrashing / RAM spikes)
- * while letting interactive user chat (P0) jump ahead of background routines (P2).
+ * 3-Level RAM-Aware Priority Semaphore for Local Ollama inference.
+ * Allows up to `OLLAMA_NUM_PARALLEL` (default 2) concurrent requests when free RAM
+ * is healthy, and automatically throttles down to 1 under memory pressure to prevent
+ * CPU thrashing or OOM freezes on 16 GB laptops.
+ * Interactive user chat (P0) always jumps ahead of background routines (P2).
  */
 export class OllamaPriorityQueue {
-  private busy = false;
+  private activeCount = 0;
+  private activeLabels = new Set<string>();
   private seq = 0;
   private waiters: PriorityWaiter[] = [];
-  private activeLabel: string | null = null;
 
-  public getStats(): { busy: boolean; activeLabel: string | null; queued: number } {
+  constructor(private readonly maxParallelMode: number | "auto" = 1) {}
+
+  private getEffectiveLimit(): number {
+    if (this.maxParallelMode === "auto") {
+      return getAllowedOllamaConcurrency();
+    }
+    return Math.max(1, this.maxParallelMode);
+  }
+
+  public getStats(): {
+    busy: boolean;
+    activeLabel: string | null;
+    activeLabels: string[];
+    activeCount: number;
+    maxConcurrency: number;
+    queued: number;
+    freeRamMb: number;
+  } {
+    const labels = Array.from(this.activeLabels);
+    const maxConcurrency = this.getEffectiveLimit();
     return {
-      busy: this.busy,
-      activeLabel: this.activeLabel,
+      busy: this.activeCount >= maxConcurrency,
+      activeLabel: labels[0] ?? null,
+      activeLabels: labels,
+      activeCount: this.activeCount,
+      maxConcurrency,
       queued: this.waiters.length,
+      freeRamMb: getRamSnapshot().freeMb,
     };
+  }
+
+  private pumpWaiters(): void {
+    const limit = this.getEffectiveLimit();
+    while (this.activeCount < limit && this.waiters.length > 0) {
+      const next = this.waiters.shift();
+      if (!next) break;
+      this.activeCount++;
+      this.activeLabels.add(next.label);
+      next.grant();
+    }
   }
 
   public async run<T>(
@@ -63,8 +100,9 @@ export class OllamaPriorityQueue {
     }
 
     const queuedAt = Date.now();
+    const limit = this.getEffectiveLimit();
 
-    if (this.busy) {
+    if (this.activeCount >= limit) {
       await new Promise<void>((resolve, reject) => {
         const waiter: PriorityWaiter = {
           priority: PRIORITY_RANK[priority] ?? 1,
@@ -96,10 +134,11 @@ export class OllamaPriorityQueue {
         // Sort by priority asc, then FIFO seq asc
         this.waiters.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.seq - b.seq));
       });
+    } else {
+      this.activeCount++;
+      this.activeLabels.add(label);
     }
 
-    this.busy = true;
-    this.activeLabel = label;
     const queueWaitMs = Date.now() - queuedAt;
 
     try {
@@ -109,14 +148,9 @@ export class OllamaPriorityQueue {
       const value = await fn();
       return { value, queueWaitMs };
     } finally {
-      this.busy = false;
-      this.activeLabel = null;
-      const next = this.waiters.shift();
-      if (next) {
-        this.busy = true;
-        this.activeLabel = next.label;
-        next.grant();
-      }
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      this.activeLabels.delete(label);
+      this.pumpWaiters();
     }
   }
 }
@@ -317,7 +351,7 @@ export class BoundedSemaphore {
 
 /** Authoritative singleton 4-Lane Resource Scheduler for local execution */
 export const resourceLanes = {
-  ollama: new OllamaPriorityQueue(),
+  ollama: new OllamaPriorityQueue("auto"),
   browser: new BrowserLanes(),
   desktop: new DesktopLease(),
   nativeIo: new BoundedSemaphore(6),

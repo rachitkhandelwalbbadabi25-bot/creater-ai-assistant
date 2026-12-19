@@ -323,7 +323,8 @@ async function postYouTubeCommentIfRequested(
     return ` (comment "${cleanComment}" cancelled: User rejected YouTube comment publication)`;
   }
 
-  // Hierarchy: DOM/MCP first when browserSessionManager has an active CDP/Playwright page, then Desktop CUA
+  // Hierarchy: Real Playwright/CDP DOM first (with full verification), then pure bun:ffi Win32 fallback
+  let domFailureReason = "";
   try {
     const { isCDPAvailable } = await import("../../mcp/browser/browserClient.js");
     const cdpUp = await isCDPAvailable().catch(() => false);
@@ -349,19 +350,41 @@ async function postYouTubeCommentIfRequested(
       if (domOutcome.status === "SUCCESS" && domOutcome.verified) {
         return ` and commented "${cleanComment}"`;
       }
-      if (domOutcome.loggedOut || domOutcome.commentsDisabled) {
+      if (domOutcome.loggedOut || domOutcome.commentsDisabled || domOutcome.status === "VERIFICATION_FAILED") {
         return ` (could not post comment "${cleanComment}": ${domOutcome.error})`;
       }
+      domFailureReason = domOutcome.error || domOutcome.status;
+    }
+
+    // If CDP isn't active on 9222, use persistent logged-in Chrome profile via Playwright DOM
+    if (approved === true) {
+      const targetWatchUrl = videoId
+        ? `https://www.youtube.com/watch?v=${videoId}`
+        : `https://www.youtube.com/results?search_query=${encodeURIComponent(videoTitle)}`;
+      const { openPageInLoggedInBrowser } = await import("../browserCopilot.js");
+      const opened = await openPageInLoggedInBrowser(targetWatchUrl);
+      if (opened.ok && opened.page) {
+        const domOutcome = await executeYouTubeCommentDOM(opened.page, {
+          commentText: cleanComment,
+          expectedVideoId: videoId,
+          expectedTitle: videoTitle,
+          approved: true,
+        });
+        if (domOutcome.status === "SUCCESS" && domOutcome.verified) {
+          return ` and commented "${cleanComment}"`;
+        }
+        return ` (could not auto-post comment "${cleanComment}": ${domOutcome.error || domOutcome.status})`;
+      }
+      domFailureReason = opened.error || "Could not open logged-in browser page for Playwright DOM comment";
     }
   } catch (domErr) {
-    log.debug("[YOUTUBE_COMMENT] DOM path unavailable, falling back to Desktop CUA", {
-      error: domErr instanceof Error ? domErr.message : String(domErr),
+    domFailureReason = domErr instanceof Error ? domErr.message : String(domErr);
+    log.warn("[YOUTUBE_COMMENT] Playwright/CDP DOM path failed, falling back to native bun:ffi Win32", {
+      error: domFailureReason,
     });
   }
 
   try {
-    // Allow Chrome tab to finish loading the YouTube watch page DOM before scrolling to #comments
-    await new Promise((r) => setTimeout(r, 3400));
     const { commentOnYouTubeDesktop } = await import("./desktopControl.js");
     const siteHint = videoTitle && videoTitle.length >= 4 ? videoTitle.slice(0, 24) : "YouTube";
     const commentRes = await commentOnYouTubeDesktop(cleanComment, siteHint, "chrome", { approved });
@@ -372,18 +395,21 @@ async function postYouTubeCommentIfRequested(
     if (commentRes?.status === "SUCCESS" && commentRes?.verified === true) {
       return ` and commented "${cleanComment}"`;
     }
+    const reason = domFailureReason
+      ? `${domFailureReason}; native fallback: ${commentRes?.error || commentRes?.status}`
+      : commentRes?.error || commentRes?.status || "comment box not ready";
     if (commentRes?.status === "PARTIAL_SUCCESS") {
-      log.warn("[YOUTUBE_COMMENT] Comment submitted, but post-publish thread verification was not confirmed", {
-        error: commentRes?.error,
+      log.warn("[YOUTUBE_COMMENT] Native fallback scrolled YouTube tab; DOM verification required", {
+        error: reason,
       });
-      return ` (submitted comment "${cleanComment}" — PARTIAL_SUCCESS: post-publish thread verification unconfirmed)`;
+      return ` (could not auto-verify comment "${cleanComment}": ${reason})`;
     }
-    log.warn("[YOUTUBE_COMMENT] Auto-comment did not complete", { error: commentRes?.error });
-    return ` (could not auto-post comment "${cleanComment}": ${commentRes?.error || "comment box not ready"})`;
+    log.warn("[YOUTUBE_COMMENT] Auto-comment did not complete", { error: reason });
+    return ` (could not auto-post comment "${cleanComment}": ${reason})`;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn("[YOUTUBE_COMMENT] Auto-comment failed", { error: msg });
-    return ` (could not auto-post comment "${cleanComment}": ${msg})`;
+    return ` (could not auto-post comment "${cleanComment}": ${domFailureReason ? `${domFailureReason}; ` : ""}${msg})`;
   }
 }
 

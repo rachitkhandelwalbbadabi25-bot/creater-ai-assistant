@@ -5,13 +5,14 @@
 import { dispatchTool } from "@tools/dispatcher.js";
 import { createLogger } from "@utils/logger.js";
 import { recordSkillUsage, type Skill } from "./manager.js";
+import { runFabricPattern } from "./fabricPatterns.js";
 
 const log = createLogger("skills/runner");
 
 export interface SkillStepRunResult {
   index: number;
   step: string;
-  mode: "tool" | "prompt";
+  mode: "tool" | "prompt" | "fabric";
   status: "success" | "failed";
   output: string;
   durationMs: number;
@@ -73,7 +74,7 @@ function parseStepArgs(argsRaw: string): Record<string, unknown> {
  */
 export async function executeSkill(
   skill: Skill,
-  options?: { channel?: "tui" | "web" | "telegram" | "voice" }
+  options?: { channel?: "tui" | "web" | "telegram" | "voice"; inputText?: string }
 ): Promise<SkillExecutionReport> {
   const startedAll = Date.now();
   const stepResults: SkillStepRunResult[] = [];
@@ -86,9 +87,36 @@ export async function executeSkill(
     if (!rawStep) continue;
 
     const stepStart = Date.now();
+    const fabricMatch = rawStep.match(/^fabric:([a-zA-Z0-9_-]+)$/i);
     const toolMatch = rawStep.match(/^([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\(([\s\S]*)\)$/);
 
-    if (toolMatch) {
+    if (fabricMatch) {
+      const patternId = fabricMatch[1]!;
+      const payload = (options?.inputText || "").trim() || `${skill.name}: ${skill.description}`;
+      const fabricRes = await runFabricPattern(patternId, payload);
+      if (fabricRes.ok && fabricRes.output) {
+        stepResults.push({
+          index: i + 1,
+          step: rawStep,
+          mode: "fabric",
+          status: "success",
+          output: formatStepOutput(fabricRes.output),
+          durationMs: Date.now() - stepStart,
+        });
+      } else {
+        allSucceeded = false;
+        stepResults.push({
+          index: i + 1,
+          step: rawStep,
+          mode: "fabric",
+          status: "failed",
+          output: "",
+          error: fabricRes.error || `Fabric pattern "${patternId}" failed.`,
+          durationMs: Date.now() - stepStart,
+        });
+        break;
+      }
+    } else if (toolMatch) {
       const [, category, toolId, argsRaw] = toolMatch;
       try {
         const args = parseStepArgs(argsRaw || "");

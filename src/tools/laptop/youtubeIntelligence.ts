@@ -428,9 +428,21 @@ export async function executeYouTubeCommentDOM(
   }
 
   try {
-    await page.evaluate(() => window.scrollBy(0, 600));
-    const placeholder = page.locator("#simplebox-placeholder, ytd-comment-simplebox-renderer #placeholder-area").first();
-    await placeholder.waitFor({ state: "visible", timeout: 6000 });
+    await page.evaluate(() => {
+      const commentsEl = document.querySelector("#comments");
+      if (commentsEl) {
+        commentsEl.scrollIntoView({ behavior: "instant" as ScrollBehavior, block: "center" });
+      } else {
+        window.scrollBy(0, 700);
+      }
+    });
+    let placeholder = page.locator("#simplebox-placeholder, ytd-comment-simplebox-renderer #placeholder-area").first();
+    let visible = await placeholder.waitFor({ state: "visible", timeout: 4000 }).then(() => true).catch(() => false);
+    if (!visible) {
+      await page.evaluate(() => window.scrollBy(0, 900));
+      placeholder = page.locator("#simplebox-placeholder, ytd-comment-simplebox-renderer #placeholder-area").first();
+      await placeholder.waitFor({ state: "visible", timeout: 6000 });
+    }
     await placeholder.click();
 
     const editable = page.locator("#contenteditable-root").first();

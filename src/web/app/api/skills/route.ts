@@ -39,6 +39,7 @@ export async function GET() {
     const webSkills = listSemanticSkills(24);
 
     const customSkillsCount = skills.filter((s) => s.source === "markdown").length;
+    const builtinSkillsCount = skills.filter((s) => s.source === "builtin").length;
     const learnedSkillsCount = skills.filter((s) => s.source === "sqlite" || s.category === "learned").length;
     const totalRuns =
       skills.reduce((sum, s) => sum + (s.usageCount ?? 0), 0) +
@@ -54,6 +55,7 @@ export async function GET() {
         stats: {
           totalSkills: skills.length + webSkills.length,
           customSkills: customSkillsCount,
+          builtinSkills: builtinSkillsCount,
           learnedSkills: learnedSkillsCount,
           webSkills: webSkills.length,
           candidatesCount: promotionCandidates.length,
@@ -148,7 +150,10 @@ export async function POST(req: Request) {
       if (!skill) {
         return NextResponse.json({ success: false, error: `Skill "${id}" not found.` }, { status: 404 });
       }
-      const report = await executeSkill(skill, { channel: "web" });
+      const report = await executeSkill(skill, {
+        channel: "web",
+        inputText: typeof body.prompt === "string" ? body.prompt : undefined,
+      });
       return NextResponse.json({ success: true, report });
     }
 

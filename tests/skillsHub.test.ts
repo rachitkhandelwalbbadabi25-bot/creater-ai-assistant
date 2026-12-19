@@ -41,4 +41,22 @@ describe("Skills Manager & Runner", () => {
       expect(deleted.deleted).toBe(true);
     }
   });
+
+  test("exposes all 14 built-in ready-made skills without hijacking normal chat", async () => {
+    const all = loadAllSkills();
+    const builtins = all.filter((s) => s.source === "builtin");
+    expect(builtins.length).toBeGreaterThanOrEqual(14);
+    expect(all.some((s) => s.id === "fabric_extract_wisdom")).toBe(true);
+    expect(all.some((s) => s.id === "fabric_summarize_hinglish")).toBe(true);
+    expect(all.some((s) => s.id === "builtin_system-health-check")).toBe(true);
+
+    // Explicit slash & /skill invocations match cleanly
+    expect(findMatchingSkill("/extract_wisdom some article text")?.id).toBe("fabric_extract_wisdom");
+    expect(findMatchingSkill("/skill summarize_hinglish summarize this")?.id).toBe("fabric_summarize_hinglish");
+    expect(findMatchingSkill("system health check")?.id).toBe("builtin_system-health-check");
+
+    // Normal casual chat must NOT be hijacked by built-in Fabric skills
+    expect(findMatchingSkill("write an email to my manager about leave")).toBeNull();
+    expect(findMatchingSkill("review my code please")).toBeNull();
+  });
 });

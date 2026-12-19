@@ -5,7 +5,13 @@
 // ════════════════════════════════════════════════════════════════════════════════
 
 import { createLogger } from "@utils/logger.js";
-import { evaluateCuaPolicy, type CuaPolicyRequest, type CuaPolicyResult } from "./cuaPolicy.js";
+import {
+  evaluateCuaPolicy,
+  type CuaApprovalPreset,
+  type CuaPolicyRequest,
+  type CuaPolicyResult,
+} from "./cuaPolicy.js";
+export { executeFastCuaReflex, parseFastCuaReflex, type FastCuaReflexResult } from "./cuaFastReflex.js";
 import { captureDesktopScreen, captureBrowserViewport, type VisualStateMetadata } from "./screenAnalyzer.js";
 import {
   createPointAnchor,
@@ -51,6 +57,9 @@ export interface CuaActionRequest {
   };
   verification?: ExpectedOutcome;
   safetyApproved?: boolean;
+  /** Execution mode: 'background' (UIA-first, no mouse hijack), 'foreground' (cursor), or 'guide' (dry-run highlight only). */
+  mode?: "background" | "foreground" | "guide";
+  approvalPreset?: CuaApprovalPreset;
 }
 
 export interface CuaBatchExecutionResult {
@@ -76,23 +85,70 @@ export interface CuaExecutionResult {
 }
 
 class AdvancedCuaEngine {
+  private aborted = false;
+  private abortReason?: string;
+  private abortedAt?: number;
+
+  /**
+   * Triggers the emergency CUA kill switch (e.g. Double-Esc global hotkey).
+   */
+  abortAll(reason = "Emergency kill switch triggered"): void {
+    this.aborted = true;
+    this.abortReason = reason;
+    this.abortedAt = Date.now();
+    log.warn(`CUA Emergency Abort triggered: ${reason}`);
+  }
+
+  /** Clears the emergency abort state so new CUA tasks can run. */
+  resetAbort(): void {
+    this.aborted = false;
+    this.abortReason = undefined;
+    this.abortedAt = undefined;
+  }
+
+  isAborted(): boolean {
+    return this.aborted;
+  }
+
   /**
    * Executes a complete closed-loop CUA action:
-   * 1. Evaluates CUA Policy (API > DOM > CUA)
+   * 1. Checks emergency kill switch & evaluates CUA Policy (API > DOM > CUA)
    * 2. Inspects current visual state (Active window / Desktop screen)
    * 3. Resolves visual anchor coordinates
-   * 4. Executes native desktop mouse/keyboard action
+   * 4. Executes UIA-first background action (or guide dry-run / foreground cursor)
    * 5. Runs post-action verification
    */
   async execute(request: CuaActionRequest): Promise<CuaExecutionResult> {
     const startTime = Date.now();
-    log.info(`Initiating CUA action: '${request.action}'`);
+    const mode = request.mode ?? "background";
+    log.info(`Initiating CUA action: '${request.action}' (mode=${mode})`);
+
+    if (this.aborted) {
+      const blockedPolicy = evaluateCuaPolicy({
+        toolId: `cua.${request.action}`,
+        userCancelled: true,
+      });
+      return {
+        success: false,
+        action: request.action,
+        policyResult: blockedPolicy,
+        error: `CUA aborted by kill switch: ${this.abortReason ?? "User cancelled"}`,
+        durationMs: Date.now() - startTime,
+      };
+    }
 
     // 1. Evaluate execution policy
     const policyReq: CuaPolicyRequest = {
       toolId: `cua.${request.action}`,
+      params: {
+        text: request.input?.text ?? request.target?.text,
+        controlName: request.target?.controlName,
+        windowTitle: request.target?.windowTitle,
+      },
       requiresVisualInteraction: true,
       safetyApproved: request.safetyApproved ?? true,
+      approvalPreset: request.approvalPreset,
+      actionDescription: `${request.action} ${request.target?.controlName ?? request.target?.text ?? ""}`.trim(),
     };
     const policy = evaluateCuaPolicy(policyReq);
 
@@ -146,11 +202,44 @@ class AdvancedCuaEngine {
           }
         }
 
+        // Guide / Dry-Run mode: resolve anchor & return preview without mutating desktop
+        if (mode === "guide") {
+          return {
+            success: true,
+            action: request.action,
+            policyResult: policy,
+            visualStateBefore,
+            targetAnchor: resolvedAnchor,
+            actionResult: {
+              success: true,
+              action: request.action,
+              message: `[GUIDE/DRY-RUN] Would execute '${request.action}' on '${request.target?.controlName ?? request.target?.text ?? "coordinates"}'`,
+            },
+            durationMs: Date.now() - startTime,
+          };
+        }
+
         // 3. Execution of the action under exclusive DesktopLease
         const actionResult: DesktopActionResult | undefined = await resourceLanes.desktop.withLease(
           `cua:${request.action}`,
           async () => {
+            if (this.aborted) {
+              return {
+                success: false,
+                action: request.action,
+                message: `Aborted by kill switch: ${this.abortReason ?? "Cancelled"}`,
+              };
+            }
+
             if (request.action === "click") {
+              // UIA-First Background Mode: click inside target app without stealing real mouse
+              const uiaTarget = request.target?.controlName || request.target?.text;
+              if (mode === "background" && uiaTarget) {
+                const uiaRes = await uiaInvokeControl(uiaTarget);
+                if (uiaRes.success || !resolvedAnchor) {
+                  return uiaRes;
+                }
+              }
               const coords = resolvedAnchor ? resolveAnchorCoordinates(resolvedAnchor, "SCREEN") : { x: 0, y: 0 };
               return await clickDesktop(coords.x, coords.y, "left");
             } else if (request.action === "double_click") {
@@ -161,6 +250,12 @@ class AdvancedCuaEngine {
               return await clickDesktop(coords.x, coords.y, "right");
             } else if (request.action === "type") {
               const textToType = request.input?.text || request.target?.text || "";
+              if (mode === "background" && request.target?.controlName) {
+                const uiaSetRes = await uiaSetValue(textToType, request.target.controlName);
+                if (uiaSetRes.success) {
+                  return uiaSetRes;
+                }
+              }
               return await typeDesktopText(textToType);
             } else if (request.action === "key") {
               const keyToPress = request.input?.key || "{ENTER}";
@@ -225,6 +320,15 @@ class AdvancedCuaEngine {
     finalVerification?: ExpectedOutcome
   ): Promise<CuaBatchExecutionResult> {
     const startTime = Date.now();
+    if (this.aborted) {
+      return {
+        success: false,
+        completed: 0,
+        total: requests.length,
+        error: `CUA batch aborted by kill switch: ${this.abortReason ?? "Cancelled"}`,
+        durationMs: Date.now() - startTime,
+      };
+    }
     if (requests.length === 0) {
       return { success: true, completed: 0, total: 0, durationMs: 0 };
     }

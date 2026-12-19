@@ -7,6 +7,9 @@ import SkillsHub from "@/components/SkillsHub";
 import MemoryExplorer from "@/components/MemoryExplorer";
 import Analytics from "@/components/Analytics";
 import Settings from "@/components/Settings";
+import AgentsHub from "@/components/AgentsHub";
+import PowerToolsManager from "@/components/PowerToolsManager";
+import CuaControlBar from "@/components/CuaControlBar";
 
 const DEFAULT_MESSAGE: ChatMessage = {
   id: "welcome",
@@ -19,11 +22,18 @@ const emptySubscribe = () => () => {};
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState("Chat");
+  // Keep visited tabs mounted (display:none when inactive) so switching tabs is 0ms instant with zero reload!
+  const [visitedTabs, setVisitedTabs] = useState<Record<string, boolean>>({ Chat: true });
   const [messages, setMessages] = useState<ChatMessage[]>([DEFAULT_MESSAGE]);
   const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(null);
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
 
-  // Synchronize from localStorage asynchronously after client mount to guarantee matching SSR HTML
+  const handleSelectTab = (tab: string) => {
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+    setActiveTab(tab);
+  };
+
+  // Synchronize from localStorage asynchronously after client mount
   useEffect(() => {
     let active = true;
     queueMicrotask(() => {
@@ -45,7 +55,7 @@ export default function Home() {
     };
   }, []);
 
-  // Save to localStorage when messages change (debounced to avoid blocking during streaming)
+  // Debounced localStorage save (1200ms so streaming tokens never thrash disk/main thread)
   useEffect(() => {
     if (!mounted || messages.length <= 1) return;
     const timer = setTimeout(() => {
@@ -54,18 +64,23 @@ export default function Home() {
       } catch (err) {
         console.error("Failed to save chat history:", err);
       }
-    }, 300);
+    }, 1200);
     return () => clearTimeout(timer);
   }, [messages, mounted]);
 
+  const sendPromptToChat = (prompt: string) => {
+    setPendingChatPrompt(prompt);
+    handleSelectTab("Chat");
+  };
+
   return (
     <main className="flex min-h-screen bg-zinc-950 text-zinc-200 selection:bg-cyan-500/30">
-      {/* Sidebar with tab control */}
-      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
+      <Sidebar activeTab={activeTab} setActiveTab={handleSelectTab} />
 
-      {/* Content Area */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden min-w-0">
-        {activeTab === "Chat" && (
+      <div className="flex-1 flex flex-col h-screen overflow-hidden min-w-0 relative">
+        <CuaControlBar />
+        {/* Chat */}
+        <div className={activeTab === "Chat" ? "flex-1 flex flex-col min-h-0 min-w-0" : "hidden"}>
           <ChatInterface
             appName="Creater"
             messages={messages}
@@ -73,18 +88,49 @@ export default function Home() {
             pendingPrompt={pendingChatPrompt}
             onConsumePendingPrompt={() => setPendingChatPrompt(null)}
           />
+        </div>
+
+        {/* Skills */}
+        {visitedTabs["Skills"] && (
+          <div className={activeTab === "Skills" ? "flex-1 flex flex-col min-h-0 overflow-y-auto" : "hidden"}>
+            <SkillsHub onUseSkillInChat={sendPromptToChat} />
+          </div>
         )}
-        {activeTab === "Skills" && (
-          <SkillsHub
-            onUseSkillInChat={(prompt) => {
-              setPendingChatPrompt(prompt);
-              setActiveTab("Chat");
-            }}
-          />
+
+        {/* Agents */}
+        {visitedTabs["Agents"] && (
+          <div className={activeTab === "Agents" ? "flex-1 overflow-y-auto" : "hidden"}>
+            <AgentsHub onUseInChat={sendPromptToChat} />
+          </div>
         )}
-        {activeTab === "Memory" && <MemoryExplorer />}
-        {activeTab === "Analytics" && <Analytics />}
-        {activeTab === "Settings" && <Settings />}
+
+        {/* Power Tools */}
+        {visitedTabs["Power Tools"] && (
+          <div className={activeTab === "Power Tools" ? "flex-1 overflow-y-auto" : "hidden"}>
+            <PowerToolsManager onUseInChat={sendPromptToChat} />
+          </div>
+        )}
+
+        {/* Memory */}
+        {visitedTabs["Memory"] && (
+          <div className={activeTab === "Memory" ? "flex-1 flex flex-col min-h-0 overflow-y-auto" : "hidden"}>
+            <MemoryExplorer />
+          </div>
+        )}
+
+        {/* Analytics */}
+        {visitedTabs["Analytics"] && (
+          <div className={activeTab === "Analytics" ? "flex-1 flex flex-col min-h-0 overflow-y-auto" : "hidden"}>
+            <Analytics />
+          </div>
+        )}
+
+        {/* Settings */}
+        {visitedTabs["Settings"] && (
+          <div className={activeTab === "Settings" ? "flex-1 flex flex-col min-h-0 overflow-y-auto" : "hidden"}>
+            <Settings />
+          </div>
+        )}
       </div>
     </main>
   );

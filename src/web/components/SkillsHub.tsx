@@ -43,7 +43,7 @@ export interface SkillItem {
   steps: string[];
   fileName: string;
   category?: string;
-  source?: "markdown" | "sqlite";
+  source?: "markdown" | "sqlite" | "builtin";
   usageCount?: number;
   lastUsedAt?: string | null;
   createdAt?: string | null;
@@ -119,6 +119,7 @@ const CATEGORY_BADGES: Record<string, string> = {
   productivity: "text-blue-400 bg-blue-500/10 border-blue-500/25",
   learned: "text-fuchsia-400 bg-fuchsia-500/10 border-fuchsia-500/25",
   ai: "text-indigo-400 bg-indigo-500/10 border-indigo-500/25",
+  fabric: "text-amber-300 bg-amber-500/10 border-amber-500/25",
   custom: "text-zinc-300 bg-zinc-800/80 border-zinc-700",
 };
 
@@ -698,7 +699,11 @@ export default function SkillsHub({
                               {cat}
                             </span>
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-zinc-800/80 text-zinc-500">
-                              {skill.source === "sqlite" ? "SQLite" : "Markdown"}
+                              {skill.source === "sqlite"
+                                ? "SQLite"
+                                : skill.source === "builtin"
+                                  ? "Built-in"
+                                  : "Markdown"}
                             </span>
                           </div>
 
@@ -711,15 +716,17 @@ export default function SkillsHub({
                             >
                               <Pencil size={14} />
                             </button>
-                            <button
-                              type="button"
-                              disabled={deletingId === skill.id}
-                              onClick={() => handleDeleteSkill(skill.id, skill.name, "skill")}
-                              className="p-1.5 rounded-lg hover:bg-rose-500/15 text-zinc-400 hover:text-rose-400 transition-colors"
-                              title="Delete skill"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {skill.source !== "builtin" && (
+                              <button
+                                type="button"
+                                disabled={deletingId === skill.id}
+                                onClick={() => handleDeleteSkill(skill.id, skill.name, "skill")}
+                                className="p-1.5 rounded-lg hover:bg-rose-500/15 text-zinc-400 hover:text-rose-400 transition-colors"
+                                title="Delete skill"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
                           </div>
                         </div>
 

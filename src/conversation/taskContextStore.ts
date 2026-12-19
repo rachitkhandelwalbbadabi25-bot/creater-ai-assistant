@@ -16,10 +16,19 @@ export interface RecentFileEntry {
   summary?: string;
 }
 
+export interface RecentOptionEntry {
+  index: number;
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 export interface SessionTaskContext {
   sessionKey: string;
   activeTarget?: SharedTargetContext;
   recentFiles: RecentFileEntry[];
+  recentOptions?: RecentOptionEntry[];
+  lastSearchQuery?: string;
   lastPlan?: UniversalExecutionPlan;
   completedActions: PlannedAction[];
   pendingActions: PlannedAction[];
@@ -28,7 +37,12 @@ export interface SessionTaskContext {
 }
 
 const CONTEXT_TTL_MS = 30 * 60 * 1000;
-const store = new Map<string, SessionTaskContext>();
+const globalForStore = globalThis as unknown as {
+  __createrTaskContextStore?: Map<string, SessionTaskContext>;
+};
+const store =
+  globalForStore.__createrTaskContextStore ??
+  (globalForStore.__createrTaskContextStore = new Map<string, SessionTaskContext>());
 
 export function buildSessionKey(channel: string = "tui", sessionId?: string): string {
   return sessionId ? `${channel}:${sessionId}` : channel;
@@ -74,6 +88,42 @@ export function setActiveTarget(
   };
   store.set(key, updated);
   log.info("Updated active target context", { sessionKey: key, targetType: target.targetType, title: target.title });
+  return updated;
+}
+
+export function setRecentOptions(
+  channel: string = "tui",
+  query: string,
+  options: Array<{ title: string; url: string; snippet?: string }>,
+  sessionId?: string
+): SessionTaskContext {
+  const key = buildSessionKey(channel, sessionId);
+  const existing = getTaskContext(channel, sessionId) ?? {
+    sessionKey: key,
+    recentFiles: [],
+    completedActions: [],
+    pendingActions: [],
+    failedActions: [],
+    updatedAt: Date.now(),
+  };
+  const indexed: RecentOptionEntry[] = options.slice(0, 10).map((item, idx) => ({
+    index: idx + 1,
+    title: item.title,
+    url: item.url,
+    snippet: item.snippet,
+  }));
+  const updated: SessionTaskContext = {
+    ...existing,
+    lastSearchQuery: query,
+    recentOptions: indexed,
+    updatedAt: Date.now(),
+  };
+  store.set(key, updated);
+  log.info("Saved recent numbered options in task context", {
+    sessionKey: key,
+    query,
+    count: indexed.length,
+  });
   return updated;
 }
 

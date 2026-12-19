@@ -17,6 +17,7 @@ import {
 import { createLogger } from "@utils/logger.js";
 import { IS_RUNTIME_DEBUG } from "@utils/perf.js";
 import { withLlmApiRetry } from "../tools/external/api.js";
+import { llmSemanticCache } from "./semanticCache.js";
 
 const log = createLogger("llm/client");
 
@@ -179,6 +180,22 @@ async function fallbackToLocal(opts: UnifiedChatOptions): Promise<string> {
 }
 
 export async function chat(opts: UnifiedChatOptions): Promise<string> {
+  const userMessages = opts.messages.filter((m) => m.role === "user");
+  const canUseSemanticCache =
+    env.ENABLE_SEMANTIC_CACHE &&
+    userMessages.length === 1 &&
+    opts.messages.length <= 2 &&
+    !opts.format;
+  const cachePrompt = canUseSemanticCache ? userMessages[0]?.content ?? "" : "";
+
+  if (canUseSemanticCache && cachePrompt) {
+    const cached = llmSemanticCache.get(opts.model, cachePrompt, "chat");
+    if (cached !== null) {
+      log.debug("LLM semantic cache hit (<1ms)", { model: opts.model, promptLen: cachePrompt.length });
+      return cached;
+    }
+  }
+
   const provider = getProvider(opts.model);
   if (provider === "ollama") {
     const { isOllamaAvailable } = await import("./ollama.js");
@@ -230,18 +247,31 @@ export async function chat(opts: UnifiedChatOptions): Promise<string> {
         return await callGemini(opts);
       default: {
         const { chat: ollamaChat } = await import("./ollama.js");
-        return await ollamaChat(opts as never);
+        const response = await ollamaChat(opts as never);
+        if (canUseSemanticCache && cachePrompt && response) {
+          llmSemanticCache.set(opts.model, cachePrompt, response, "chat");
+        }
+        return response;
       }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const isAbort =
+      Boolean((opts as { signal?: AbortSignal }).signal?.aborted) ||
+      (err instanceof Error && err.name === "AbortError") ||
+      /\baborted\b/i.test(message);
+    if (isAbort) {
+      throw err;
+    }
+
     log.error(`Cloud provider (${provider}) failed: ${message}. Initiating fallback chain.`);
-    // Fallback chain for specific model failures
-    const fallbackModels = [];
-    if (opts.model === "qwen2.5:3b") {
-      fallbackModels.push("qwen2.5:1.5b", "phi3:mini");
+    // Fallback chain for specific model failures — NEVER recurse into the same model
+    const fallbackModels: string[] = [];
+    if (opts.model === "qwen3:4b") {
+      fallbackModels.push("qwen2.5:3b");
     }
     for (const fbModel of fallbackModels) {
+      if (fbModel === opts.model) continue;
       try {
         log.info(`Attempting fallback model: ${fbModel}`);
         const fbOpts = { ...opts, model: fbModel } as any;
@@ -480,7 +510,7 @@ export async function chatWithTools(opts: ChatWithToolsOptions): Promise<ChatWit
         error: err instanceof Error ? err.message : String(err),
       });
       const ollamaModule = await import("./ollama.js");
-      return ollamaModule.chatWithTools({ ...opts, model: env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b" });
+      return ollamaModule.chatWithTools({ ...opts, model: env.OLLAMA_PRIMARY_MODEL || "qwen3:4b" });
     }
   }
 
@@ -488,6 +518,6 @@ export async function chatWithTools(opts: ChatWithToolsOptions): Promise<ChatWit
   const ollamaModule = await import("./ollama.js");
   return ollamaModule.chatWithTools({
     ...opts,
-    model: env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b",
+    model: env.OLLAMA_PRIMARY_MODEL || "qwen3:4b",
   });
 }

@@ -25,7 +25,10 @@ export async function skillAgentNode(state: GraphState): Promise<GraphState> {
     };
   }
 
-  const report = await executeSkill(skill, { channel: state.channel });
+  const report = await executeSkill(skill, {
+    channel: state.channel,
+    inputText: state.currentInput,
+  });
 
   return {
     ...state,

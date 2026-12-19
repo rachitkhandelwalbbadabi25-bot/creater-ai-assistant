@@ -15,6 +15,8 @@ import { join, basename, resolve } from "path";
 import { PROJECT_ROOT } from "@config/index.js";
 import { createLogger } from "@utils/logger.js";
 import { db, initDatabase } from "@memory/db.js";
+import { STARTER_SKILL_TEMPLATES } from "./catalog.js";
+import { listFabricPatterns } from "./fabricPatterns.js";
 
 const log = createLogger("skills/manager");
 
@@ -50,7 +52,7 @@ export interface Skill {
   steps: string[];
   fileName: string;
   category?: string;
-  source?: "markdown" | "sqlite";
+  source?: "markdown" | "sqlite" | "builtin";
   usageCount?: number;
   lastUsedAt?: string | null;
   createdAt?: string | null;
@@ -107,8 +109,63 @@ function getSqliteSkillMap(): Map<string, SqliteSkillRow> {
   return map;
 }
 
+const FABRIC_SAFE_TRIGGERS: Record<string, string[]> = {
+  extract_wisdom: ["/extract_wisdom", "extract wisdom"],
+  summarize_hinglish: ["/summarize_hinglish", "hinglish summary"],
+  analyze_logs: ["/analyze_logs", "analyze error logs"],
+  review_code: ["/review_code", "fabric code review"],
+  write_email: ["/write_email", "draft crisp email"],
+  create_quiz: ["/create_quiz", "study quiz flashcards"],
+  meeting_actions: ["/meeting_actions", "meeting action items"],
+  compare_options: ["/compare_options", "fabric compare options"],
+  explain_simple: ["/explain_simple", "explain like a friend"],
+  daily_plan: ["/daily_plan", "prioritized daily plan"],
+};
+
+function getBuiltinReadySkills(sqliteMap: Map<string, SqliteSkillRow>): Skill[] {
+  const builtins: Skill[] = [];
+
+  for (const tpl of STARTER_SKILL_TEMPLATES) {
+    const key = tpl.name.toLowerCase().trim();
+    const dbRow = sqliteMap.get(key);
+    builtins.push({
+      id: `builtin_${slugifySkillName(tpl.name)}`,
+      name: tpl.name,
+      description: tpl.description,
+      category: tpl.category,
+      triggers: tpl.triggers,
+      steps: tpl.steps,
+      fileName: "",
+      source: "builtin",
+      usageCount: Number(dbRow?.usage_count ?? 0),
+      lastUsedAt: dbRow?.last_used_at ?? null,
+      createdAt: dbRow?.created_at ?? null,
+    });
+  }
+
+  for (const pattern of listFabricPatterns()) {
+    const key = pattern.name.toLowerCase().trim();
+    const dbRow = sqliteMap.get(key);
+    builtins.push({
+      id: `fabric_${pattern.id}`,
+      name: pattern.name,
+      description: pattern.description,
+      category: "fabric",
+      triggers: FABRIC_SAFE_TRIGGERS[pattern.id] ?? [`/${pattern.id}`],
+      steps: [`fabric:${pattern.id}`],
+      fileName: "",
+      source: "builtin",
+      usageCount: Number(dbRow?.usage_count ?? 0),
+      lastUsedAt: dbRow?.last_used_at ?? null,
+      createdAt: dbRow?.created_at ?? null,
+    });
+  }
+
+  return builtins;
+}
+
 /**
- * Load all skills from Markdown storage and SQLite registry (deduplicated by name).
+ * Load all skills from Markdown storage, SQLite registry, and built-in ready-made skills (deduplicated by name).
  */
 export function loadAllSkills(): Skill[] {
   const storageDir = resolveStorageDir();
@@ -153,6 +210,15 @@ export function loadAllSkills(): Skill[] {
       lastUsedAt: row.last_used_at ?? null,
       createdAt: row.created_at ?? null,
     });
+    seenNames.add(key);
+  }
+
+  // Include built-in ready-made Starter Templates & Fabric skills unless overridden by user/SQLite
+  for (const builtin of getBuiltinReadySkills(sqliteMap)) {
+    const key = builtin.name.toLowerCase().trim();
+    if (seenNames.has(key)) continue;
+    skills.push(builtin);
+    seenNames.add(key);
   }
 
   return skills;
@@ -207,15 +273,21 @@ export function findMatchingSkill(input: string): Skill | null {
   const trimmed = input.trim();
   const lowerInput = trimmed.toLowerCase();
 
-  // 1. Explicit invocation: "/skill <name>" or "run skill <name>" / "use skill <name>"
+  // 1. Explicit invocation: "/skill <name> [args]" or "run skill <name> [args]"
   const explicitMatch = trimmed.match(/^(?:\/skill|(?:run|execute|use|trigger)\s+skill)\s+(.+)$/i);
   if (explicitMatch) {
     const requested = explicitMatch[1]!.trim().toLowerCase().replace(/^["']|["']$/g, "");
+    const firstToken = requested.split(/\s+/)[0] || "";
     const byName = skills.find(
       (s) =>
         s.name.toLowerCase() === requested ||
         s.id.toLowerCase() === requested ||
-        slugifySkillName(s.name) === slugifySkillName(requested)
+        s.id.toLowerCase() === `fabric_${requested}` ||
+        slugifySkillName(s.name) === slugifySkillName(requested) ||
+        (firstToken.length >= 3 &&
+          (s.id.toLowerCase() === firstToken ||
+            s.id.toLowerCase() === `fabric_${firstToken}` ||
+            slugifySkillName(s.name) === firstToken))
     );
     if (byName) return byName;
   }

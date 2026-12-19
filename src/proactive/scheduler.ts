@@ -7,6 +7,8 @@ import { env } from "@config/index.js";
 import { generateMorningBriefing } from "./briefing.js";
 import { generateNightCheck } from "./nightCheck.js";
 import { checkDeadlines, checkBatteryAlert, checkLateNightAlert } from "./alerts.js";
+import { deliverWeeklyReview } from "./weeklyReview.js";
+import { runBrainBackup } from "@tools/memoryBackup.js";
 import { runMemoryMaintenance } from "@memory/summarizer.js";
 import { archiveStaleNodes } from "@memory/graph.js";
 import { createLogger } from "@utils/logger.js";
@@ -69,6 +71,20 @@ const PROACTIVE_JOBS = [
     cron: "0 */4 * * *",
     actionName: "archiveStaleNodes",
     actionFn: async () => { archiveStaleNodes(); },
+  },
+  {
+    id: "proactive_nightly_brain_backup",
+    name: "Nightly SQLite Brain Backup",
+    cron: "30 2 * * *",
+    actionName: "runBrainBackup",
+    actionFn: async () => { await runBrainBackup(); },
+  },
+  {
+    id: "proactive_sunday_weekly_review",
+    name: "Sunday Hinglish Weekly Review",
+    cron: "0 21 * * 0",
+    actionName: "deliverWeeklyReview",
+    actionFn: async () => { await deliverWeeklyReview(true); },
   },
 ];
 

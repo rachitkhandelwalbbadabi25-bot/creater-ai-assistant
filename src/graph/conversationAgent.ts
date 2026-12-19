@@ -16,6 +16,7 @@ import {
   markLastAssistantMessageDefective,
 } from "@memory/shortTerm.js";
 import { conversationStateEngine } from "../conversation/state/ConversationStateEngine.js";
+import { getTaskContext } from "../conversation/taskContextStore.js";
 import {
   validateConversationalResponse,
   buildRegenerationFeedback,
@@ -23,6 +24,8 @@ import {
   type ResponseValidationContext,
 } from "../conversation/validation/ResponseValidator.js";
 import { createLogger } from "@utils/logger.js";
+import { buildEvolutionRulesPromptBlock } from "../orchestration/agentTelemetry.js";
+import { compressConversationContext } from "@llm/cascadeAndFactGuard.js";
 
 const log = createLogger("graph/conversationAgent");
 
@@ -143,20 +146,40 @@ export async function conversationAgentNode(state: GraphState): Promise<GraphSta
       ? "VOICE MODE ACTIVE: Reply naturally like a real person talking out loud (1-3 short, crisp sentences; NO markdown, NO bullet lists, NO emojis, NO code blocks unless explicitly asked)."
       : "";
 
+  const evolutionRulesBlock = buildEvolutionRulesPromptBlock(12);
+
+  const taskCtx = getTaskContext(state.channel, sessionId) ?? getTaskContext(state.channel);
+  let activeSessionContextBlock = "";
+  if (taskCtx?.recentOptions && taskCtx.recentOptions.length > 0) {
+    const optsList = taskCtx.recentOptions
+      .map((o) => `${o.index}. ${o.title} (${o.url})${o.snippet ? ` — ${o.snippet.slice(0, 90)}` : ""}`)
+      .join("\n");
+    activeSessionContextBlock =
+      `ACTIVE SESSION CONTEXT (from previous search "${taskCtx.lastSearchQuery ?? ""}"):\n${optsList}\n` +
+      `GROUNDING RULE: If the user refers to an option, link, or follow-up from the list above, answer strictly using these exact items. NEVER pretend you don't know the options and NEVER invent or hallucinate details not present in the context.`;
+  } else if (taskCtx?.activeTarget?.title || taskCtx?.activeTarget?.url) {
+    activeSessionContextBlock =
+      `ACTIVE SESSION TARGET: ${taskCtx.activeTarget.title ?? ""} ${taskCtx.activeTarget.url ?? taskCtx.activeTarget.filePath ?? ""}\n` +
+      `GROUNDING RULE: Keep follow-ups grounded in this active target and conversation history. Never hallucinate facts.`;
+  }
+
   const systemContent = [
     conversationalPrompt,
     voiceDirective,
+    activeSessionContextBlock,
+    evolutionRulesBlock,
     turnInfo.promptDirective,
     state.contextBlock,
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  const messages: ChatMessage[] = [
+  const rawMessages: ChatMessage[] = [
     { role: "system", content: systemContent },
     ...historyMessages,
     { role: "user", content: state.currentInput },
   ];
+  const { messages } = compressConversationContext(rawMessages, { maxTotalChars: 4500, keepRecent: 6 });
 
   const numPredict = getNumPredict("conversation");
   const ctxOptions = {

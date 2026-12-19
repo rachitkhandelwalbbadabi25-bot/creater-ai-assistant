@@ -168,6 +168,8 @@ export default function Settings() {
               "gemini-1.5-pro",
               "deepseek-chat",
               "grok-beta",
+              "qwen3:4b",
+              "qwen3:4b",
               "qwen2.5:3b",
               "qwen2.5:7b",
             ]}

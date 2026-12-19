@@ -20,7 +20,10 @@ import { checkOllamaHealth, ensureModel } from "@llm/ollama.js";
 import { Models, isLocalModel } from "@config/models.js";
 import { initVectorStore } from "@memory/vector.js";
 import { startScheduler, stopScheduler } from "@proactive/scheduler.js";
+import { proactiveFolderWatcher } from "@proactive/folderWatcher.js";
+import { sendNtfyAlert } from "@proactive/ntfyClient.js";
 import { startTelegramBot, stopTelegramBot } from "@bot/telegram.js";
+import { startWhatsAppBot, stopWhatsAppBot } from "@bot/whatsapp.js";
 import { startTUI } from "@tui/app.js";
 import { startWakeWordDetection, stopWakeWordDetection } from "@voice/wakeWord.js";
 import { setupGlobalErrorHandler } from "@utils/errorHandler.js";
@@ -107,8 +110,8 @@ async function main(): Promise<void> {
       }
 
       // Startup config validation
-      const coderModel = env.OLLAMA_CODER_MODEL || "qwen2.5:3b";
-      const primaryModel2 = env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b";
+      const coderModel = env.OLLAMA_CODER_MODEL || "qwen3:4b";
+      const primaryModel2 = env.OLLAMA_PRIMARY_MODEL || "qwen3:4b";
       log.info(`[OLLAMA_CONFIG] primary=${primaryModel2} fast=${env.OLLAMA_FAST_MODEL} coder=${coderModel} num_ctx=2048`);
       if (coderModel !== primaryModel2 && coderModel === "qwen2.5:7b") {
         log.warn(`[MODEL_WARNING] coder model (${coderModel}) differs from primary model (${primaryModel2}) — may cause OOM on low-RAM systems`);
@@ -122,11 +125,24 @@ async function main(): Promise<void> {
   log.info("Initializing vector store...");
   initVectorStore();
 
-  // 5. Start proactive scheduler
+  // 5. Start proactive scheduler & Downloads folder watcher
   startScheduler();
+  if (env.PROACTIVE_ENABLED) {
+    proactiveFolderWatcher.onFileDetected((ev) => {
+      log.info(`[Proactive Watcher] ${ev.suggestion}`, { file: ev.filePath, category: ev.category });
+      sendNtfyAlert({
+        title: `Creater AI: New ${ev.category}`,
+        message: ev.suggestion,
+        priority: "low",
+        tags: ["file_folder"],
+      }).catch(() => {});
+    });
+    proactiveFolderWatcher.start();
+  }
 
-  // 6. Start Telegram bot (if enabled)
+  // 6. Start Telegram & WhatsApp bots (if enabled)
   startTelegramBot();
+  startWhatsAppBot().catch((e) => log.warn("WhatsApp bot startup skipped/failed", { error: String(e) }));
 
   // 7. Start Voice Wake Word (if enabled)
   if (env.VOICE_ENABLED) {
@@ -154,7 +170,9 @@ async function main(): Promise<void> {
   const shutdown = () => {
     log.info("Shutting down...");
     stopScheduler();
+    proactiveFolderWatcher.stop().catch(() => {});
     stopTelegramBot();
+    stopWhatsAppBot();
     stopWakeWordDetection();
     log.info("Goodbye! 👋");
     process.exit(0);

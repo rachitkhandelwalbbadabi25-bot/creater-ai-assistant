@@ -9,11 +9,42 @@ import { validateCommand, checkToolSafety } from "../tools/safety.js";
 const log = createLogger("cua/policy");
 
 export type ExecutionLayer = "NATIVE" | "DOM" | "CUA";
+export type CuaApprovalPreset = "only_when_it_matters" | "every_action" | "never";
 export type CuaDecision =
   | "CUA_NOT_REQUIRED"
   | "CUA_ALLOWED"
   | "CUA_REQUIRED"
   | "CUA_UNAVAILABLE";
+
+let activeApprovalPreset: CuaApprovalPreset = "only_when_it_matters";
+
+export function setCuaApprovalPreset(preset: CuaApprovalPreset): void {
+  activeApprovalPreset = preset;
+  log.info(`CUA approval preset updated to '${preset}'`);
+}
+
+export function getCuaApprovalPreset(): CuaApprovalPreset {
+  return activeApprovalPreset;
+}
+
+const HIGH_RISK_ACTION_PATTERN =
+  /\b(send|submit|buy|purchase|pay|checkout|delete|remove|drop|uninstall|format|record|publish|post|transfer)\b/i;
+
+export function isHighRiskCuaAction(
+  toolId: string,
+  params?: Record<string, unknown>,
+  actionDescription?: string
+): boolean {
+  const haystack = [
+    toolId,
+    actionDescription ?? "",
+    typeof params?.command === "string" ? params.command : "",
+    typeof params?.text === "string" ? params.text : "",
+    typeof params?.controlName === "string" ? params.controlName : "",
+    typeof params?.target === "string" ? params.target : "",
+  ].join(" ");
+  return HIGH_RISK_ACTION_PATTERN.test(haystack);
+}
 
 export interface CuaPolicyRequest {
   toolId: string;
@@ -27,6 +58,8 @@ export interface CuaPolicyRequest {
   requiresVisualInteraction?: boolean;
   userCancelled?: boolean;
   safetyApproved?: boolean;
+  approvalPreset?: CuaApprovalPreset;
+  actionDescription?: string;
 }
 
 export interface CuaPolicyResult {
@@ -96,7 +129,16 @@ const CUA_VISUAL_TOOLS = new Set([
   Enforces precedence: Native → DOM → CUA
  */
 export function evaluateCuaPolicy(request: CuaPolicyRequest): CuaPolicyResult {
-  const { toolId, params, failure, requiresVisualInteraction, userCancelled, safetyApproved } = request;
+  const {
+    toolId,
+    params,
+    failure,
+    requiresVisualInteraction,
+    userCancelled,
+    safetyApproved,
+    approvalPreset = activeApprovalPreset,
+    actionDescription,
+  } = request;
 
   // 1. User Cancellation — Never trigger CUA on explicit cancellation
   if (userCancelled) {
@@ -109,22 +151,34 @@ export function evaluateCuaPolicy(request: CuaPolicyRequest): CuaPolicyResult {
     };
   }
 
-  // 2. Safety Check — Check tool safety classification
+  // 2. Safety Check — Check tool safety classification + 3-tier "Ask before" preset
   const commandStr = typeof params?.command === "string" ? params.command : toolId;
   const commandCheck = validateCommand(commandStr);
   const toolSafety = checkToolSafety(toolId);
-  
-  if (!commandCheck.allowed && safetyApproved === false) {
-    log.warn(`Safety policy blocked command execution: ${commandStr} (${commandCheck.reason})`);
+  const highRiskAction = isHighRiskCuaAction(toolId, params, actionDescription);
+
+  let requiresConfirmation = commandCheck.requiresConfirmation || toolSafety.requiresConfirmation;
+  if (approvalPreset === "every_action") {
+    requiresConfirmation = true;
+  } else if (approvalPreset === "only_when_it_matters") {
+    requiresConfirmation = requiresConfirmation || highRiskAction;
+  } else if (approvalPreset === "never") {
+    // Hard-blocked dangerous commands still require confirmation
+    requiresConfirmation = !commandCheck.allowed;
+  }
+
+  if ((!commandCheck.allowed || (requiresConfirmation && approvalPreset === "every_action") || (highRiskAction && approvalPreset === "only_when_it_matters")) && safetyApproved === false) {
+    const blockReason = !commandCheck.allowed
+      ? `Safety policy blocked command execution: ${commandCheck.reason}`
+      : `Approval required under '${approvalPreset}' preset for '${toolId}'.`;
+    log.warn(blockReason);
     return {
-      targetLayer: NATIVE_TOOLS.has(toolId) ? "NATIVE" : "DOM",
+      targetLayer: NATIVE_TOOLS.has(toolId) ? "NATIVE" : DOM_TOOLS.has(toolId) ? "DOM" : "CUA",
       decision: "CUA_UNAVAILABLE",
-      reason: `Safety policy blocked command execution: ${commandCheck.reason}`,
+      reason: blockReason,
       requiresConfirmation: true,
     };
   }
-
-  const requiresConfirmation = commandCheck.requiresConfirmation || toolSafety.requiresConfirmation;
 
   // 3. Handle Failure Scenarios
   if (failure) {

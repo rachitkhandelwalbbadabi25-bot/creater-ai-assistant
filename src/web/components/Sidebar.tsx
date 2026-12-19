@@ -4,11 +4,13 @@ import React, { useEffect, useState } from "react";
 import { 
   Activity, 
   Blocks,
+  Bot,
   Cpu, 
   Database, 
   Heart, 
   MessageSquare, 
   Settings, 
+  Sparkles,
   Zap,
   Battery
 } from "lucide-react";
@@ -35,7 +37,7 @@ export default function Sidebar({ activeTab, setActiveTab }: { activeTab: string
 
     const scheduleNext = () => {
       if (!mounted) return;
-      timer = setTimeout(fetchData, 15000);
+      timer = setTimeout(fetchData, 45000);
     };
 
     const fetchData = async () => {
@@ -99,6 +101,18 @@ export default function Sidebar({ activeTab, setActiveTab }: { activeTab: string
           label="Skills" 
           active={activeTab === "Skills"} 
           onClick={() => setActiveTab("Skills")}
+        />
+        <NavItem 
+          icon={<Bot size={20} />} 
+          label="Agents" 
+          active={activeTab === "Agents"} 
+          onClick={() => setActiveTab("Agents")}
+        />
+        <NavItem 
+          icon={<Sparkles size={20} />} 
+          label="Power Tools" 
+          active={activeTab === "Power Tools"} 
+          onClick={() => setActiveTab("Power Tools")}
         />
         <NavItem 
           icon={<Database size={20} />} 

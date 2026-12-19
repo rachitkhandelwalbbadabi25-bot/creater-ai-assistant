@@ -18,11 +18,20 @@ import { normalizeIntent } from "../runtime/semantic/intentDetector.js";
 import { addMessage } from "@memory/shortTerm.js";
 import { detectComplexity } from "../orchestration/complexityDetector.js";
 import { routeFastCommand } from "./commandRouter.js";
+import { tryHandlePowerTool } from "./powerToolBridge.js";
+import { executeClosedChoiceIntent } from "../runtime/intent/closedChoiceRouter.js";
 import executionAgentNode from "../agents/executionAgent.js";
 import { runAgentBus } from "../orchestration/agentBus.js";
 import { tracer } from "../monitoring/tracer.js";
 import { getDB, initDatabase } from "@memory/db.js";
 import { listLearnedLessons, getSkillPromotionCandidates } from "../intelligence/proceduralMemory.js";
+import {
+  reportAgentSpawned,
+  reportAgentFinished,
+  findCustomAgentByMention,
+  buildEvolutionRulesPromptBlock,
+} from "../orchestration/agentTelemetry.js";
+import { chat as llmChat, chatStream as llmChatStream } from "@llm/client.js";
 
 const log = createLogger("graph/supervisor");
 
@@ -106,6 +115,76 @@ const AGENTS: Record<string, AgentNode> = {
   executionAgent: executionAgentWrapper,
   skillAgent: skillAgentNode,
 };
+
+const BUILTIN_AGENT_LABELS: Record<string, { name: string; role: string }> = {
+  conversationAgent: { name: "Conversation Agent", role: "Hinglish Chat & Context" },
+  taskAgent: { name: "Task Agent", role: "Tool & Command Executor" },
+  emotionAgent: { name: "Emotion Agent", role: "Mood & Empathy" },
+  laptopAgent: { name: "Laptop Agent", role: "Windows PC Automation" },
+  projectAgent: { name: "Project Agent", role: "Code & Workspace Ops" },
+  plannerAgent: { name: "Planner Agent", role: "Multi-step Task Planning" },
+  executionAgent: { name: "Execution Agent", role: "Plan Step Runner" },
+  skillAgent: { name: "Skill Agent", role: "Saved Skill Runner" },
+  powerTools: { name: "Power Tools", role: "Local Superpowers Bridge" },
+  multiAgent: { name: "Agent Bus", role: "Multi-Agent Coordinator" },
+};
+
+async function tryRunCustomAgentMention(
+  rawInput: string,
+  onToken?: (token: string) => void
+): Promise<{ handled: boolean; agentName?: string; reply: string }> {
+  const match = findCustomAgentByMention(rawInput);
+  if (!match) return { handled: false, reply: "" };
+
+  const { agent, task } = match;
+  const started = Date.now();
+  reportAgentSpawned({
+    id: agent.id,
+    name: agent.name,
+    role: agent.role,
+    kind: "custom",
+    model: agent.model,
+    task,
+  });
+
+  try {
+    const rulesBlock = buildEvolutionRulesPromptBlock(10);
+    const sysPrompt = [agent.systemPrompt, rulesBlock].filter(Boolean).join("\n\n");
+    const messages = [
+      { role: "system" as const, content: sysPrompt },
+      { role: "user" as const, content: task },
+    ];
+    const reply = onToken
+      ? await llmChatStream({ model: agent.model, messages }, onToken)
+      : await llmChat({ model: agent.model, messages });
+
+    reportAgentFinished({
+      id: agent.id,
+      ok: true,
+      output: reply,
+      durationMs: Date.now() - started,
+    });
+
+    return {
+      handled: true,
+      agentName: agent.name,
+      reply: `🤖 **@${agent.name}** (${agent.role}):\n\n${reply}`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    reportAgentFinished({
+      id: agent.id,
+      ok: false,
+      error: msg,
+      durationMs: Date.now() - started,
+    });
+    return {
+      handled: true,
+      agentName: agent.name,
+      reply: `❌ Custom agent **@${agent.name}** error: ${msg}`,
+    };
+  }
+}
 
 function buildLiveSelfEvolutionSummary(): string {
   try {
@@ -525,6 +604,48 @@ export async function processMessageStreaming(
       return deterministicReply;
     }
 
+    const customMentionRes = await tryRunCustomAgentMention(input, wrappedOnToken);
+    if (customMentionRes.handled) {
+      state.response = customMentionRes.reply;
+      state.intent = "custom_agent";
+      state.targetAgent = customMentionRes.agentName ?? "customAgent";
+      state.currentStep = "done";
+      persistDeterministicConversation(input, customMentionRes.reply, channel, sessionId);
+      if (streamedChars === 0) wrappedOnToken?.(customMentionRes.reply);
+      return customMentionRes.reply;
+    }
+
+    const ptStart = Date.now();
+    const powerRes = await tryHandlePowerTool(input, channel, sessionId);
+    if (powerRes.handled) {
+      reportAgentSpawned({
+        id: "powerTools",
+        name: BUILTIN_AGENT_LABELS.powerTools.name,
+        role: BUILTIN_AGENT_LABELS.powerTools.role,
+        kind: "builtin",
+        model: "local-native",
+        task: `${powerRes.toolName ?? "tool"}: ${input.slice(0, 80)}`,
+      });
+      reportAgentFinished({
+        id: "powerTools",
+        ok: true,
+        output: powerRes.reply,
+        durationMs: Date.now() - ptStart,
+      });
+      state.response = powerRes.reply;
+      state.intent = powerRes.toolName ?? "power_tool";
+      state.targetAgent = "powerTools";
+      state.currentStep = "done";
+      persistDeterministicConversation(input, powerRes.reply, channel, sessionId);
+      wrappedOnToken?.(powerRes.reply);
+      logPerf(log, "processMessageStreaming completed", startTime, {
+        agent: "powerTools",
+        tool: powerRes.toolName,
+        responseLen: powerRes.reply.length,
+      });
+      return powerRes.reply;
+    }
+
     const fastCmd = routeFastCommand(input);
     const isExplicitSkill = /^(?:\/skill|(?:run|execute|use|trigger)\s+skill)\s+/i.test(input.trim());
     const matchedSkill = (!fastCmd || isExplicitSkill) ? findMatchingSkill(input) : null;
@@ -549,6 +670,29 @@ export async function processMessageStreaming(
       return state.response;
     }
 
+    const shouldRouteViaClosedChoiceFirst = Boolean(
+      fastCmd &&
+        ((fastCmd.kind === "youtube" && (fastCmd.comment || fastCmd.commentOnly)) ||
+          fastCmd.kind === "browser_act")
+    );
+    if (shouldRouteViaClosedChoiceFirst) {
+      const closedChoice = await executeClosedChoiceIntent(input, channel, sessionId, undefined, signal);
+      if (closedChoice.handled) {
+        state.response = closedChoice.reply;
+        state.intent = closedChoice.action;
+        state.targetAgent = "closedChoiceRouter";
+        state.currentStep = "done";
+        persistDeterministicConversation(input, closedChoice.reply, channel, sessionId);
+        wrappedOnToken?.(closedChoice.reply);
+        logPerf(log, "processMessageStreaming completed", startTime, {
+          agent: "closedChoiceRouter",
+          intent: closedChoice.action,
+          responseLen: closedChoice.reply.length,
+        });
+        return closedChoice.reply;
+      }
+    }
+
     const compResult = detectComplexity(input);
     if (!fastCmd && compResult.mode === "multi-agent") {
       const multiAgentResponse = await runAgentBus({
@@ -569,6 +713,19 @@ export async function processMessageStreaming(
       const routed = await routeExecutionState(state, input);
       state = routed.state;
 
+      if (!routed.bypassedExecution && (state.targetAgent === "conversationAgent" || state.targetAgent === "taskAgent")) {
+        const closedChoice = await executeClosedChoiceIntent(input, channel, sessionId, undefined, signal);
+        if (closedChoice.handled) {
+          state.response = closedChoice.reply;
+          state.intent = closedChoice.action;
+          state.targetAgent = "closedChoiceRouter";
+          state.currentStep = "done";
+          persistDeterministicConversation(input, closedChoice.reply, channel, sessionId);
+          wrappedOnToken?.(closedChoice.reply);
+          return closedChoice.reply;
+        }
+      }
+
       if (!routed.bypassedExecution) {
         let currentAgent = state.targetAgent || "taskAgent";
         const maxRedispatch = 6;
@@ -579,7 +736,33 @@ export async function processMessageStreaming(
           if (executedAgent === "plannerAgent") {
             log.info("[PLANNER_AGENT_DISPATCH]", { requestId, intent: state.intent, targetAgent: executedAgent });
           }
-          state = await tracer.trace(`agent:${executedAgent}`, "agent", () => agentFn(state));
+          const agentMeta = BUILTIN_AGENT_LABELS[executedAgent] ?? { name: executedAgent, role: "Built-in Agent" };
+          const agentStart = Date.now();
+          reportAgentSpawned({
+            id: executedAgent,
+            name: agentMeta.name,
+            role: agentMeta.role,
+            kind: "builtin",
+            model: state.selectedModel || "local",
+            task: input.slice(0, 120),
+          });
+          try {
+            state = await tracer.trace(`agent:${executedAgent}`, "agent", () => agentFn(state));
+            reportAgentFinished({
+              id: executedAgent,
+              ok: true,
+              output: state.response,
+              durationMs: Date.now() - agentStart,
+            });
+          } catch (agentErr) {
+            reportAgentFinished({
+              id: executedAgent,
+              ok: false,
+              error: agentErr instanceof Error ? agentErr.message : String(agentErr),
+              durationMs: Date.now() - agentStart,
+            });
+            throw agentErr;
+          }
           if (!state.targetAgent || state.targetAgent === executedAgent) {
             break;
           }
@@ -683,6 +866,43 @@ export async function processMessage(
         return deterministicReply;
       }
 
+      const customMentionRes = await tryRunCustomAgentMention(input);
+      if (customMentionRes.handled) {
+        state.response = customMentionRes.reply;
+        state.intent = "custom_agent";
+        state.targetAgent = customMentionRes.agentName ?? "customAgent";
+        state.currentStep = "done";
+        persistDeterministicConversation(input, customMentionRes.reply, channel, sessionId);
+        tracer.endTrace(trace.id, "completed");
+        return customMentionRes.reply;
+      }
+
+      const ptStart = Date.now();
+      const powerRes = await tryHandlePowerTool(input, channel, sessionId);
+      if (powerRes.handled) {
+        reportAgentSpawned({
+          id: "powerTools",
+          name: BUILTIN_AGENT_LABELS.powerTools.name,
+          role: BUILTIN_AGENT_LABELS.powerTools.role,
+          kind: "builtin",
+          model: "local-native",
+          task: `${powerRes.toolName ?? "tool"}: ${input.slice(0, 80)}`,
+        });
+        reportAgentFinished({
+          id: "powerTools",
+          ok: true,
+          output: powerRes.reply,
+          durationMs: Date.now() - ptStart,
+        });
+        state.response = powerRes.reply;
+        state.intent = powerRes.toolName ?? "power_tool";
+        state.targetAgent = "powerTools";
+        state.currentStep = "done";
+        persistDeterministicConversation(input, powerRes.reply, channel, sessionId);
+        tracer.endTrace(trace.id, "completed");
+        return powerRes.reply;
+      }
+
       const fastCmd = routeFastCommand(input);
       const isExplicitSkill = /^(?:\/skill|(?:run|execute|use|trigger)\s+skill)\s+/i.test(input.trim());
       const matchedSkill = (!fastCmd || isExplicitSkill) ? findMatchingSkill(input) : null;
@@ -702,6 +922,24 @@ export async function processMessage(
         return state.response;
       }
 
+      const shouldRouteViaClosedChoiceFirst = Boolean(
+        fastCmd &&
+          ((fastCmd.kind === "youtube" && (fastCmd.comment || fastCmd.commentOnly)) ||
+            fastCmd.kind === "browser_act")
+      );
+      if (shouldRouteViaClosedChoiceFirst) {
+        const closedChoice = await executeClosedChoiceIntent(input, channel, sessionId);
+        if (closedChoice.handled) {
+          state.response = closedChoice.reply;
+          state.intent = closedChoice.action;
+          state.targetAgent = "closedChoiceRouter";
+          state.currentStep = "done";
+          persistDeterministicConversation(input, closedChoice.reply, channel, sessionId);
+          tracer.endTrace(trace.id, "completed");
+          return closedChoice.reply;
+        }
+      }
+
       const compResult = detectComplexity(input);
       if (!fastCmd && compResult.mode === "multi-agent") {
         const multiAgentResponse = await runAgentBus({ userGoal: input, requestId, channel, sessionId });
@@ -709,6 +947,19 @@ export async function processMessage(
       } else {
         const routed = await routeExecutionState(state, input);
         state = routed.state;
+
+        if (!routed.bypassedExecution && (state.targetAgent === "conversationAgent" || state.targetAgent === "taskAgent")) {
+          const closedChoice = await executeClosedChoiceIntent(input, channel, sessionId);
+          if (closedChoice.handled) {
+            state.response = closedChoice.reply;
+            state.intent = closedChoice.action;
+            state.targetAgent = "closedChoiceRouter";
+            state.currentStep = "done";
+            persistDeterministicConversation(input, closedChoice.reply, channel, sessionId);
+            tracer.endTrace(trace.id, "completed");
+            return closedChoice.reply;
+          }
+        }
 
         if (!routed.bypassedExecution) {
           // --- Begin redispatch loop ---
@@ -721,7 +972,33 @@ export async function processMessage(
             const agentFn = AGENTS[executedAgent] ?? taskAgentNode;
             log.info('[AGENT_DISPATCH]', { agent: executedAgent });
             console.log(`[INTENT_BEFORE_SUPERVISOR] requestId=${requestId} intent=${state.intent} targetAgent=${state.targetAgent} currentStep=${state.currentStep} selectedModel=${state.selectedModel}`);
-            state = await tracer.trace(`agent:${executedAgent}`, "agent", () => agentFn(state!));
+            const agentMeta = BUILTIN_AGENT_LABELS[executedAgent] ?? { name: executedAgent, role: "Built-in Agent" };
+            const agentStart = Date.now();
+            reportAgentSpawned({
+              id: executedAgent,
+              name: agentMeta.name,
+              role: agentMeta.role,
+              kind: "builtin",
+              model: state.selectedModel || "local",
+              task: input.slice(0, 120),
+            });
+            try {
+              state = await tracer.trace(`agent:${executedAgent}`, "agent", () => agentFn(state!));
+              reportAgentFinished({
+                id: executedAgent,
+                ok: true,
+                output: state.response,
+                durationMs: Date.now() - agentStart,
+              });
+            } catch (agentErr) {
+              reportAgentFinished({
+                id: executedAgent,
+                ok: false,
+                error: agentErr instanceof Error ? agentErr.message : String(agentErr),
+                durationMs: Date.now() - agentStart,
+              });
+              throw agentErr;
+            }
             console.log(`[INTENT_AFTER_SUPERVISOR] requestId=${requestId} intent=${state.intent} targetAgent=${state.targetAgent} currentStep=${state.currentStep} selectedModel=${state.selectedModel}`);
             // If no further target change or same agent, stop
             if (!state.targetAgent || state.targetAgent === executedAgent) {

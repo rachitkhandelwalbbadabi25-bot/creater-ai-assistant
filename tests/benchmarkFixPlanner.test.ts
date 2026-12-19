@@ -21,6 +21,8 @@ import {
   executeUniversalPlan,
   defaultActionVerifier,
   runWithExecutionSignal,
+  extractiveSummarizer,
+  ensureSourceLinksPreserved,
 } from "../src/orchestration/universalExecutor.js";
 import {
   getTaskContext,
@@ -506,5 +508,44 @@ describe("Fix Groups 2 & 4 — Planner, Context Continuity, Synthesis & Verifica
       expect(String(w.params.fileName)).not.toContain("/./");
       expect(String(w.params.fileName)).toMatch(/^temp_planner_fix_tests\/parallel\/[ab]_/);
     }
+  });
+
+  it("15. Constraint clauses ('Use official sources', 'Report elapsed time') and duplicate verify_file are deduplicated", () => {
+    const plan = decomposeTask(
+      "Research official documentation for Alpha, Beta, and Gamma. Compare how they handle tasks and recovery. Use official sources and include source links for each claim. Save the report to temp_planner_fix_tests/r1.md. Reopen the saved file, verify its contents and source links, and report the total elapsed time."
+    );
+    expect(plan.actions.some((a) => a.type === "task.execute_step")).toBe(false);
+    expect(plan.actions.filter((a) => a.type === "fs.verify_file").length).toBe(1);
+    expect(plan.actions.filter((a) => a.type === "fs.write_document").length).toBe(1);
+  });
+
+  it("16. extractiveSummarizer produces structured Markdown with comparison table and exact source links", async () => {
+    const tabSource = [
+      "### Tab 1: Alpha Docs",
+      "URL: https://alpha.example.dev/docs",
+      "Headings: Workflows | Recovery",
+      "Alpha supports durable DAG retries and checkpointing.",
+      "",
+      "### Tab 2: Beta Docs",
+      "URL: https://beta.example.dev/docs",
+      "Headings: Browser | Agents",
+      "Beta runs isolated CDP sessions with bounded memory.",
+    ].join("\n");
+
+    const md = await extractiveSummarizer("Create a comparison table of workflow patterns", tabSource);
+    expect(md).toContain("## Comparison Table");
+    expect(md).toContain("https://alpha.example.dev/docs");
+    expect(md).toContain("https://beta.example.dev/docs");
+    expect(md).toContain("## Verified Source Links");
+  });
+
+  it("17. ensureSourceLinksPreserved strips dangling cutoff bullets and appends real source URLs when LLM omits them", () => {
+    const rawLlm = "### Comparison\n- Tool A supports workflows.\n\n### Conclusion\n-";
+    const source = "1. Tool A\nURL: https://toola.example.dev/docs\n2. Tool B\nURL: https://toolb.example.dev/docs";
+    const fixed = ensureSourceLinksPreserved(rawLlm, source);
+    expect(fixed).not.toMatch(/### Conclusion\s*\n-$/);
+    expect(fixed).toContain("## Verified Source Links");
+    expect(fixed).toContain("https://toola.example.dev/docs");
+    expect(fixed).toContain("https://toolb.example.dev/docs");
   });
 });

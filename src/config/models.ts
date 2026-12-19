@@ -103,7 +103,7 @@ export const Models = {
       if (ProviderAvailability.grok) return "grok-beta";
       return env.DEFAULT_CLOUD_MODEL;
     }
-    return env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b";
+    return env.OLLAMA_PRIMARY_MODEL || "qwen3:4b";
   },
   /** Lightweight model for routing, emotion detection, quick classification */
   get FAST() {
@@ -120,7 +120,7 @@ export const Models = {
       if (ProviderAvailability.deepseek) return "deepseek-chat";
       return env.DEFAULT_CLOUD_MODEL;
     }
-    return env.OLLAMA_FAST_MODEL || "qwen2.5:3b";
+    return env.OLLAMA_FAST_MODEL || "qwen3:4b";
   },
   /** Code-specialized model for all coding tasks */
   get CODER() {
@@ -137,7 +137,7 @@ export const Models = {
       if (ProviderAvailability.gemini) return "gemini-1.5-pro";
       return env.DEFAULT_CLOUD_MODEL;
     }
-    return env.OLLAMA_CODER_MODEL || "qwen2.5:3b";
+    return env.OLLAMA_CODER_MODEL || "qwen3:4b";
   },
   /** Embedding model for semantic memory and RAG */
   get EMBED() {

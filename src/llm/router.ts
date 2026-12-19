@@ -47,6 +47,10 @@ export function getModelOverride(): string | null {
 const INTENT_TO_AGENT: Record<string, string> = {
   chitchat: "conversationAgent",
   [IntentEnum.CONVERSATION]: "conversationAgent",
+  continuation: "conversationAgent",
+  brainstorming: "conversationAgent",
+  planning: "conversationAgent",
+  technical_discussion: "conversationAgent",
   task_management: "taskAgent",
   project_query: "projectAgent",
   code_request: "projectAgent",
@@ -66,13 +70,20 @@ const INTENT_TO_AGENT: Record<string, string> = {
 // ─── Quick Keyword Route ─────────────────────────────────────────────────────────
 function quickKeywordRoute(message: string): IntentResult | null {
   const msg = message.toLowerCase();
-  if (msg.match(/\b(hi|hello|hey|how are you|good morning|good evening|what are you doing|kya kar rahe|what'?s up|wassup)\b/))
+  if (msg.match(/\b(hi|hello|hey|how are you|good morning|good evening|what are you doing|kya kar rahe|kya haal|kaise ho|what'?s up|wassup|namaste)\b/))
     return { intent: IntentEnum.CONVERSATION, confidence: 0.95, entities: {} };
-  // Emotional support / empathy
-  if (msg.match(/\b(sad|happy|angry|upset|stress|stressed|anxious|anxiety|depressed|depression|tired|lonely|alone|hopeless|overwhelmed|burnout|excited|grateful|mood|feel|feeling|nobody understands|emotional patterns?|emotion profile|emotion history)\b/))
+  // Emotional support / empathy (English + Hinglish)
+  if (msg.match(/\b(sad|happy|angry|upset|stress|stressed|anxious|anxiety|depressed|depression|tired|lonely|alone|hopeless|overwhelmed|burnout|excited|grateful|mood|feel|feeling|tension|thak gaya|udaas|pareshan|nobody understands|emotional patterns?|emotion profile|emotion history)\b/))
     return { intent: "emotion_support", confidence: 0.9, entities: {} };
+  // Browser / System / File actions (English + Hinglish)
+  if (msg.match(/\b(chrome khol|browser khol|youtube khol|open chrome|open browser|website khol|search kar)\b/))
+    return { intent: "browser_action", confidence: 0.9, entities: {} };
+  if (msg.match(/\b(file dhoondh|folder khol|downloads me|find file|read pdf|pdf padh)\b/))
+    return { intent: "file_operation", confidence: 0.9, entities: {} };
+  if (msg.match(/\b(yaad hai|remember|memory me|pichli baar|kal kya)\b/))
+    return { intent: "memory_query", confidence: 0.9, entities: {} };
   // Technical discussion / code related
-  if (msg.match(/\b(code|bug|error|function|class|import|typescript|javascript)\b/))
+  if (msg.match(/\b(code|bug|error|function|class|import|typescript|javascript|code likh|fix kar)\b/))
     return { intent: "technical_discussion", confidence: 0.9, entities: {} };
   // Planning / scheduling
   if (msg.match(/\b(plan|schedule|timeline|deadline|milestone)\b/))
@@ -81,10 +92,10 @@ function quickKeywordRoute(message: string): IntentResult | null {
   if (msg.match(/\b(idea|brainstorm|concept|prototype)\b/))
     return { intent: "brainstorming", confidence: 0.9, entities: {} };
   // Continuation / follow‑up
-  if (msg.match(/\b(continue|go on|next|more|add)\b/))
+  if (msg.match(/\b(continue|go on|next|more|add|aage bata|aur bata)\b/))
     return { intent: "continuation", confidence: 0.85, entities: {} };
   // Task / reminder shortcuts
-  if (msg.match(/\b(task|todo|remind|deadline|schedule)\b/))
+  if (msg.match(/\b(task|todo|remind|yaad dila|deadline|schedule)\b/))
     return { intent: "task_management", confidence: 0.9, entities: {} };
   // Fallback none
   return null;

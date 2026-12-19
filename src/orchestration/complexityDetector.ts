@@ -85,7 +85,11 @@ export function detectComplexity(input: string): ComplexityResult {
   if (score > 40) complexity = "high";
   else if (score > 20) complexity = "medium";
 
-  const mode: Mode = complexity === "low" ? "legacy" : "multi-agent";
+  // Only escalate to multi-agent orchestration when an actual planning/research/project/compound
+  // task signal is present — never force 21+ word casual Hinglish/English chat into runAgentBus!
+  const hasActionOrTaskSignal =
+    hasCompoundChain || planningScore > 0 || researchScore > 0 || projectScore > 0;
+  const mode: Mode = complexity !== "low" && hasActionOrTaskSignal ? "multi-agent" : "legacy";
 
   logPerf(log, "Complexity detection completed", start, { wordCount, score, complexity, mode });
   return { complexity, score, mode };

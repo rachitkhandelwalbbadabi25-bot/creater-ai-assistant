@@ -590,7 +590,11 @@ export async function executeScheduledJob(
     }
 
     job.updatedAt = now;
-    updateTask(`job_${job.id}`, () => mapJobToTaskState(job));
+    try {
+      updateTask(`job_${job.id}`, () => mapJobToTaskState(job));
+    } catch {
+      // Non-fatal: scheduled job may have been deleted while executing
+    }
     persistScheduleToDb(job);
     recordOccurrenceOutcomeInDb(occurrenceKey, "SUCCESS", undefined, {
       title: job.name,
@@ -622,7 +626,11 @@ export async function executeScheduledJob(
     }
 
     job.updatedAt = now;
-    updateTask(`job_${job.id}`, () => mapJobToTaskState(job));
+    try {
+      updateTask(`job_${job.id}`, () => mapJobToTaskState(job));
+    } catch {
+      // Non-fatal: scheduled job may have been deleted while executing
+    }
     persistScheduleToDb(job);
     recordOccurrenceOutcomeInDb(occurrenceKey, "FAILED", err.message || String(err));
 

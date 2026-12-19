@@ -500,16 +500,17 @@ export function parseYouTubeCommand(
     action = "search";
   }
 
-  // Extract comment text (handles both "and comment ..." and standalone "comment ... that ...")
+  // Extract comment text (handles "and comment ...", "and do the comment - ...", and standalone "comment on that video ...")
   let comment: string | undefined;
   if (!hasNegatedComment) {
     const commentClauseMatch = raw.match(
-      /(?:^|\s+(?:and|then|aur)\s+)(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment|reply)\b\s*([\s\S]+)$/i
+      /(?:^|\s+(?:and|then|aur)\s+)(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:(?:do|make|put|add)\s+(?:(?:a|the)\s+)?)?(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment|reply)\b\s*(?:[:\-–—]\s*)?([\s\S]+)$/i
     );
     if (commentClauseMatch && commentClauseMatch[1]) {
       const clauseBody = commentClauseMatch[1].trim();
       const quotedComment = clauseBody.match(/["'“](.+?)["'”]/);
-      const thatMatch = !quotedComment ? clauseBody.match(/\bthat\s+(.+)$/i) : null;
+      const isTargetRefThat = /^(?:on|in|under|to)\s+(?:that|this)\s+(?:video|livestream|stream|post)\b/i.test(clauseBody);
+      const thatMatch = !quotedComment && !isTargetRefThat ? clauseBody.match(/\bthat\s+(.+)$/i) : null;
       if (quotedComment && quotedComment[1].trim()) {
         comment = quotedComment[1].trim();
       } else if (thatMatch && thatMatch[1].trim()) {
@@ -517,11 +518,15 @@ export function parseYouTubeCommand(
       } else {
         const cleanedComment = clauseBody
           .replace(
+            /^(?:on|in|under|to|pe|par)\s+(?:their|thier|the|this|that|his|her|its)?\s*(?:video|videos|livestream|stream|youtube|it|post)\b\s*(?:[:\-–—]\s*)?/i,
+            ""
+          )
+          .replace(
             /\s+(?:on|in|under|to|pe|par)\s+(?:their|thier|the|this|that|his|her|its|video|videos|livestream|stream|youtube|it|post)\b[\s\S]*$/i,
             ""
           )
           .replace(/\s+(?:comment\s*)?(?:kar|karo|kar\s*do|de|do|now|abhi|ab|bhai|bro|yaar|please)+$/i, "")
-          .replace(/^["'“]|["'”.,!?]+$/g, "")
+          .replace(/^["'“\-–—:]+|["'”.,!?]+$/g, "")
           .trim();
         if (cleanedComment) {
           comment = cleanedComment;
@@ -546,12 +551,15 @@ export function parseYouTubeCommand(
   }
 
   if (isStandaloneComment) {
-    // If referencing "this video", keep query undefined so active target is used; otherwise extract target query
-    const isThisVideoRef = /\bthis\s+video\b/i.test(raw);
+    // If referencing "this video" or "that video", keep query undefined so active target is used; otherwise extract target query
+    const isThisVideoRef = /\b(?:this|that)\s+video\b/i.test(raw);
     let targetQuery: string | undefined;
     if (!isThisVideoRef) {
       let targetPart = raw
-        .replace(/^(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment)\s*/i, "")
+        .replace(
+          /^(?:(?:ok|okay|now|abhi|ab|please)\s+)*(?:(?:do|make|put|add)\s+(?:(?:a|the)\s+)?)?(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment)\s*/i,
+          ""
+        )
         .replace(/["'“][^"'”]+["'”]/g, " ")
         .replace(/^(?:on|in|under|to)\s+/i, "")
         .replace(/\bthat\s+[\s\S]+$/i, "")
@@ -578,9 +586,9 @@ export function parseYouTubeCommand(
     .replace(/\s+(?:but|and)\s+(?:don'?t|do\s+not|never)\s+(?:add\s+a?\s*)?(?:comment|commenting)\b[\s\S]*$/i, "")
     .replace(/\s+without\s+commenting\b[\s\S]*$/i, "");
 
-  // Strip trailing secondary clauses such as "and comment 'hello' on their video now", "and like the video", "and subscribe"
+  // Strip trailing secondary clauses such as "and comment 'hello' on their video now", "and do the comment - ...", "and like the video", "and subscribe"
   query = query.replace(
-    /\s+(?:and|then|aur)\s+(?:please\s+)?(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment|reply|write|type|say|post|like|subscribe|share)\b[\s\S]*$/i,
+    /\s+(?:and|then|aur)\s+(?:please\s+)?(?:(?:do|make|put|add)\s+(?:(?:a|the)\s+)?)?(?:comment|write\s+a?\s*comment|post\s+a?\s*comment|leave\s+a?\s*comment|reply|write|type|say|post|like|subscribe|share)\b[\s\S]*$/i,
     ""
   );
 

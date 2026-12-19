@@ -134,7 +134,7 @@ async function warmupModel(model: string): Promise<void> {
   }
 }
 
-export function startOllamaWarmup(model = env.OLLAMA_PRIMARY_MODEL || "qwen2.5:3b"): void {
+export function startOllamaWarmup(model = env.OLLAMA_PRIMARY_MODEL || "qwen3:4b"): void {
   // Respect user-configurable flag to disable automatic model warmup. This prevents the warmup
   // process from running during startup when not needed, which can interfere with request latency
   // and cause the "llama runner process has terminated" instability in certain environments.
@@ -683,6 +683,7 @@ export async function chatWithTools(opts: ChatWithToolsOptions & { priority?: Ol
               keep_alive: env.OLLAMA_KEEP_ALIVE,
               signal: opts.signal,
               stream: false,
+              ...(opts.model.toLowerCase().startsWith("qwen3") ? { think: false } : {}),
             } as any),
             env.OLLAMA_TIMEOUT_MS,
             `Tool chat with ${opts.model}`
@@ -803,16 +804,44 @@ export async function chat(opts: ChatOptions): Promise<string> {
             console.log("[PS_BEFORE]", psBefore);
           }
 
-          const result = await withTimeout(
-            client.chat({
+          const runOllamaChatRequest = async (): Promise<ChatResponse> => {
+            if (opts.signal) {
+              // ollama-js client.chat() ignores per-request AbortSignal; use native fetch so timeouts
+              // actually cancel the HTTP stream and release withOllamaLock immediately.
+              const baseUrl = env.OLLAMA_BASE_URL.replace(/\/+$/, "");
+              const res = await fetch(`${baseUrl}/api/chat`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: opts.signal,
+                body: JSON.stringify({
+                  model: opts.model,
+                  messages: opts.messages,
+                  options: runtimeOptions,
+                  ...(opts.format ? { format: opts.format } : {}),
+                  keep_alive: env.OLLAMA_KEEP_ALIVE,
+                  stream: false,
+                  ...(opts.model.toLowerCase().startsWith("qwen3") ? { think: false } : {}),
+                }),
+              });
+              if (!res.ok) {
+                const errText = await res.text().catch(() => "");
+                throw new Error(`Ollama HTTP ${res.status}: ${errText || res.statusText}`);
+              }
+              return (await res.json()) as ChatResponse;
+            }
+            return (await client.chat({
               model: opts.model,
               messages: opts.messages,
               options: runtimeOptions,
               format: opts.format,
               keep_alive: env.OLLAMA_KEEP_ALIVE,
-              signal: opts.signal,
               stream: false,
-            } as any),
+              ...(opts.model.toLowerCase().startsWith("qwen3") ? { think: false } : {}),
+            } as any)) as unknown as ChatResponse;
+          };
+
+          const result = await withTimeout(
+            runOllamaChatRequest(),
             env.OLLAMA_TIMEOUT_MS,
             `Chat with ${opts.model}`
           );
@@ -902,6 +931,7 @@ export async function chatStream(
           keep_alive: env.OLLAMA_KEEP_ALIVE,
           signal: opts.signal,
           stream: true,
+          ...(opts.model.toLowerCase().startsWith("qwen3") ? { think: false } : {}),
         } as any),
         env.OLLAMA_TIMEOUT_MS,
         `Chat stream connection with ${opts.model}`

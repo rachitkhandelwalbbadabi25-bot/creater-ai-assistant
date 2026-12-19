@@ -84,11 +84,20 @@ const EnvSchema = z.object({
   // Ollama
   OLLAMA_BASE_URL: z.string().url().default("http://localhost:11434"),
   OLLAMA_TIMEOUT_MS: z.coerce.number().default(120000),
-  OLLAMA_KEEP_ALIVE: z.string().default("30m"),
-  OLLAMA_FAST_MODEL: z.string().default("qwen2.5:3b"),
-  OLLAMA_PRIMARY_MODEL: z.string().default("qwen2.5:3b"),
-  OLLAMA_CODER_MODEL: z.string().default("qwen2.5:3b"),
+  OLLAMA_KEEP_ALIVE: z.string().default("15m"),
+  OLLAMA_FAST_MODEL: z.string().default("qwen3:4b"),
+  OLLAMA_PRIMARY_MODEL: z.string().default("qwen3:4b"),
+  OLLAMA_CODER_MODEL: z.string().default("qwen3:4b"),
   OLLAMA_EMBED_MODEL: z.string().default("nomic-embed-text"),
+  OLLAMA_NUM_PARALLEL: z.coerce.number().min(1).max(4).default(1),
+  OLLAMA_MAX_LOADED_MODELS: z.coerce.number().min(1).max(4).default(1),
+  MIN_FREE_RAM_MB: z.coerce.number().min(512).max(8192).default(2048),
+  ENABLE_SQLITE_VEC: envBoolean.default(true),
+  ENABLE_SEMANTIC_CACHE: envBoolean.default(true),
+  NTFY_URL: z.string().url().default("https://ntfy.sh"),
+  NTFY_TOPIC: z.string().default(""),
+  COMPOSIO_MCP_URL: z.string().default(""),
+  COMPOSIO_API_KEY: z.string().default(""),
   ENABLE_OLLAMA_WARMUP: envBoolean.default(false), // disabled — prevents runner contention
 
   // API keys (optional — enable cloud providers)

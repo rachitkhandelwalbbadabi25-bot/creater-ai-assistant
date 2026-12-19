@@ -9,6 +9,8 @@ import { GenerationPresets } from "@config/models.js";
 import { DEFAULT_NUM_CTX } from "@llm/constants.js";
 import { getNumPredict } from "@llm/tokenBudget.js";
 import { addMessage, getChannelChatHistory } from "@memory/shortTerm.js";
+import { getTaskContext } from "../conversation/taskContextStore.js";
+import { buildEvolutionRulesPromptBlock } from "../orchestration/agentTelemetry.js";
 import { createLogger } from "@utils/logger.js";
 
 const log = createLogger("graph/taskAgent");
@@ -29,7 +31,31 @@ export async function taskAgentNode(state: GraphState): Promise<GraphState> {
   const brevityHint = isConversational
     ? " Keep your response under 80 words unless the user explicitly asks for detail."
     : "";
-  const systemContent = [OPTIMIZED_SYSTEM_PROMPT + brevityHint, state.contextBlock].filter(Boolean).join("\n\n");
+
+  const taskCtx = getTaskContext(state.channel, state.sessionId) ?? getTaskContext(state.channel);
+  let activeSessionContextBlock = "";
+  if (taskCtx?.recentOptions && taskCtx.recentOptions.length > 0) {
+    const optsList = taskCtx.recentOptions
+      .map((o) => `${o.index}. ${o.title} (${o.url})${o.snippet ? ` — ${o.snippet.slice(0, 90)}` : ""}`)
+      .join("\n");
+    activeSessionContextBlock =
+      `ACTIVE SESSION CONTEXT (from previous search "${taskCtx.lastSearchQuery ?? ""}"):\n${optsList}\n` +
+      `GROUNDING RULE: If the user refers to an option, link, or follow-up from the list above, answer strictly using these exact items. NEVER pretend you don't know the options and NEVER hallucinate.`;
+  } else if (taskCtx?.activeTarget?.title || taskCtx?.activeTarget?.url) {
+    activeSessionContextBlock =
+      `ACTIVE SESSION TARGET: ${taskCtx.activeTarget.title ?? ""} ${taskCtx.activeTarget.url ?? taskCtx.activeTarget.filePath ?? ""}\n` +
+      `GROUNDING RULE: Keep follow-ups grounded in this active target and conversation history.`;
+  }
+
+  const evolutionRulesBlock = buildEvolutionRulesPromptBlock(8);
+  const systemContent = [
+    OPTIMIZED_SYSTEM_PROMPT + brevityHint,
+    activeSessionContextBlock,
+    evolutionRulesBlock,
+    state.contextBlock,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   const messages: ChatMessage[] = [
     { role: "system", content: systemContent },
